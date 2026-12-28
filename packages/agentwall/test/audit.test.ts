@@ -57,3 +57,47 @@ describe('AuditStore', () => {
     expect(store.listCalls({ limit: 10, server: 'fs' }).map((r) => r.session_id)).toEqual(['b', 'a']);
   });
 });
+
+describe('AuditStore migrations', () => {
+  it('upgrades a phase-1 database in place and keeps its rows', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const Database = (await import('better-sqlite3')).default;
+    const dir = mkdtempSync(join(tmpdir(), 'agentwall-mig-'));
+    const file = join(dir, 'old.db');
+    const old = new Database(file);
+    old.exec(`CREATE TABLE calls (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, server TEXT NOT NULL,
+      direction TEXT NOT NULL, kind TEXT NOT NULL, rpc_id TEXT, method TEXT NOT NULL, tool TEXT, params TEXT, result TEXT,
+      error TEXT, status TEXT NOT NULL, started_at REAL NOT NULL, ended_at REAL, latency_ms REAL, truncated INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO calls (session_id, server, direction, kind, method, status, started_at) VALUES ('old', 'fs', 'client_to_server', 'request', 'ping', 'ok', 1);`);
+    old.close();
+
+    store = new AuditStore(file);
+    const [row] = store.listCalls({ limit: 5 });
+    expect(row).toMatchObject({ session_id: 'old', decision: null, rule: null });
+    expect(store.listApprovals({})).toEqual([]);
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('AuditStore decisions and approvals', () => {
+  it('records the policy decision and blocked calls', () => {
+    store = new AuditStore(':memory:');
+    const id = store.recordRequest({ sessionId: 's', server: 'fs', direction: 'client_to_server', rpcId: 1, method: 'tools/call', params: { name: 'rm' }, startedAt: 0 });
+    store.recordDecision(id, { decision: 'deny', rule: 'no-rm', reason: 'nope' });
+    store.recordResponse(id, { result: { isError: true }, isError: true, blocked: true, endedAt: 1 });
+    expect(store.listCalls({ limit: 1 })[0]).toMatchObject({ status: 'blocked', decision: 'deny', rule: 'no-rm', reason: 'nope' });
+  });
+
+  it('decides an approval exactly once', () => {
+    store = new AuditStore(':memory:');
+    const a = store.createApproval({ callId: 1, sessionId: 's', server: 'fs', tool: 'write_file', args: { path: '/x' }, rule: 'r', reason: undefined, createdAt: 10, expiresAt: 100 });
+    expect(store.listApprovals({ status: 'pending' }).map((r) => r.id)).toEqual([a]);
+    expect(store.decideApproval(a, 'approved', 'cli', 20)).toBe(true);
+    expect(store.decideApproval(a, 'denied', 'cli', 21)).toBe(false);
+    expect(store.getApproval(a)).toMatchObject({ status: 'approved', decided_by: 'cli', decided_at: 20, tool: 'write_file' });
+    expect(store.listApprovals({ status: 'pending' })).toEqual([]);
+  });
+});

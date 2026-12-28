@@ -1,0 +1,52 @@
+# AgentWall policy for @modelcontextprotocol/server-filesystem.
+# Put it in your project folder: "." below means the folder this file is in.
+#
+#   agentwall policy check filesystem.yaml
+#   agentwall policy test filesystem.yaml --tool read_text_file --args '{"path":".env"}'
+version: 1
+
+# Anything not allowed below is blocked, and hidden from the agent's tool list.
+default: deny
+
+approval:
+  timeout: 2m
+
+rules:
+  # Checked first, so no later rule can let these through.
+  - name: no-secrets
+    tool: "*"
+    action: deny
+    reason: secrets such as .env files and private keys stay private
+    when:
+      path|paths|source|destination:
+        glob: ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*", "**/.git/config"]
+
+  - name: read-project
+    tool: [read_file, read_text_file, read_media_file, list_directory, list_directory_with_sizes,
+           directory_tree, search_files, get_file_info, read_multiple_files]
+    action: allow
+    when:
+      path|paths: { within: . }
+
+  - name: list-roots
+    tool: list_allowed_directories
+    action: allow
+
+  - name: write-project
+    tool: [write_file, edit_file, append_file, create_directory]
+    action: allow
+    when:
+      path: { within: . }
+
+  # Moving, copying and deleting can lose work: ask a person first.
+  - name: confirm-move-delete
+    tool: [move_file, copy_file, delete_file, delete_directory]
+    action: approve
+    when:
+      path|source|destination: { within: . }
+
+limits:
+  - name: write-burst
+    tool: [write_file, edit_file, append_file]
+    max: 30
+    per: 1m

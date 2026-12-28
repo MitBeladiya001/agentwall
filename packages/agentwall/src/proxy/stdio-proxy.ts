@@ -1,19 +1,22 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import type { Readable, Writable } from 'node:stream';
-import { performance } from 'node:perf_hooks';
-import { LineSplitter, classify } from '../jsonrpc.js';
-import type { AuditStore, Direction } from '../audit/store.js';
+import { LineSplitter } from '../jsonrpc.js';
+import type { AuditStore } from '../audit/store.js';
+import type { PolicyEngine } from '../policy/engine.js';
+import { Session } from '../session.js';
 
 export interface StdioProxyOptions {
   command: string;
   args: string[];
-  /** Name used for this upstream server in the audit log. */
+  /** Name used for this upstream server in policies and the audit log. */
   serverName: string;
   /** Environment for the upstream server. Defaults to the full environment of this process. */
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   audit?: AuditStore;
+  /** Current policy; a getter so reloads apply to the next call. */
+  policy?: () => PolicyEngine | undefined;
+  notify?: (title: string, body: string) => void;
   sessionId?: string;
   /** Agent side. Defaults to process.stdin / process.stdout. */
   input?: Readable;
@@ -24,29 +27,38 @@ export interface StdioProxyOptions {
   shutdownGraceMs?: number;
 }
 
-const now = () => performance.timeOrigin + performance.now();
-const opposite = (d: Direction): Direction => (d === 'client_to_server' ? 'server_to_client' : 'client_to_server');
-
 /**
- * A transparent proxy between an MCP client on stdin/stdout and an upstream MCP server
- * spawned as a child process. Every line is forwarded byte-for-byte; parsed copies go to the audit log.
+ * Runs an upstream MCP server as a child process and connects it to the agent on stdin/stdout.
+ * Framing and process handling live here; policy, approvals and auditing live in Session.
  */
 export class StdioProxy {
-  readonly sessionId: string;
+  readonly session: Session;
   private child?: ChildProcess;
-  /** `${direction}:${rpcId}` of an open request → audit row id */
-  private pending = new Map<string, number>();
   private readonly log: (msg: string) => void;
+  private toChild?: Writable;
 
   constructor(private readonly opts: StdioProxyOptions) {
-    this.sessionId = opts.sessionId ?? randomUUID();
     this.log = opts.log ?? ((m) => process.stderr.write(`[agentwall] ${m}\n`));
+    const output = opts.output ?? process.stdout;
+    this.session = new Session({
+      serverName: opts.serverName,
+      sessionId: opts.sessionId,
+      audit: opts.audit,
+      policy: opts.policy,
+      notify: opts.notify,
+      log: this.log,
+      toClient: (line) => void output.write(line + '\n'),
+      toServer: (line) => void this.toChild?.write(line + '\n'),
+    });
+  }
+
+  get sessionId(): string {
+    return this.session.sessionId;
   }
 
   /** Starts the upstream server and proxies until it exits. Resolves with its exit code. */
   run(): Promise<number> {
     const input = this.opts.input ?? process.stdin;
-    const output = this.opts.output ?? process.stdout;
 
     return new Promise<number>((resolve) => {
       const child = spawn(this.opts.command, this.opts.args, {
@@ -56,17 +68,19 @@ export class StdioProxy {
         shell: process.platform === 'win32',
       });
       this.child = child;
+      this.toChild = child.stdin!;
 
-      const toServer = new LineSplitter((line) => this.handle('client_to_server', line, child.stdin!), {
-        onError: (e) => this.log(`client: ${e.message}`),
-      });
-      const toClient = new LineSplitter((line) => this.handle('server_to_client', line, output), {
+      const fromClient = new LineSplitter((line) => {
+        this.session.fromClient(line).catch((e) => this.log(`internal error: ${(e as Error).message}`));
+      }, { onError: (e) => this.log(`client: ${e.message}`) });
+      const fromServer = new LineSplitter((line) => this.session.fromServer(line), {
         onError: (e) => this.log(`server: ${e.message}`),
       });
 
-      const onInput = (chunk: Buffer) => toServer.push(chunk);
+      const onInput = (chunk: Buffer) => fromClient.push(chunk);
       const onInputEnd = () => {
-        toServer.flush();
+        fromClient.flush();
+        this.session.close();
         child.stdin?.end();
         const grace = this.opts.shutdownGraceMs ?? 5000;
         setTimeout(() => this.stop('SIGTERM'), grace).unref();
@@ -74,13 +88,14 @@ export class StdioProxy {
       };
       input.on('data', onInput);
       input.once('end', onInputEnd);
-      child.stdout!.on('data', (chunk: Buffer) => toClient.push(chunk));
+      child.stdout!.on('data', (chunk: Buffer) => fromServer.push(chunk));
       child.stdin!.on('error', (e) => this.log(`upstream stdin: ${e.message}`));
 
       let settled = false;
       const finish = (code: number) => {
         if (settled) return;
         settled = true;
+        this.session.close();
         input.off('data', onInput);
         input.off('end', onInputEnd);
         resolve(code);
@@ -90,8 +105,7 @@ export class StdioProxy {
         finish(127);
       });
       child.once('close', (code, signal) => {
-        toClient.flush();
-        if (this.pending.size) this.log(`upstream exited with ${this.pending.size} request(s) unanswered`);
+        fromServer.flush();
         finish(code ?? (signal ? 128 + signalNumber(signal) : 1));
       });
     });
@@ -101,45 +115,6 @@ export class StdioProxy {
   stop(signal: NodeJS.Signals = 'SIGTERM'): void {
     const c = this.child;
     if (c && c.exitCode === null && c.signalCode === null) c.kill(signal);
-  }
-
-  private handle(direction: Direction, line: string, dest: Writable): void {
-    dest.write(line + '\n');
-    try {
-      this.audit(direction, line);
-    } catch (e) {
-      // Auditing must never break the agent's session.
-      this.log(`audit failed: ${(e as Error).message}`);
-    }
-  }
-
-  private audit(direction: Direction, line: string): void {
-    let msg: unknown;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      this.log(`${direction}: forwarded a line that is not JSON`);
-      return;
-    }
-    const store = this.opts.audit;
-    const c = classify(msg);
-    const m = msg as Record<string, unknown>;
-    const base = { sessionId: this.sessionId, server: this.opts.serverName, direction };
-
-    if (c.kind === 'request') {
-      const id = store?.recordRequest({ ...base, rpcId: c.id, method: c.method, params: m.params, startedAt: now() });
-      if (id !== undefined) this.pending.set(`${direction}:${c.id}`, id);
-    } else if (c.kind === 'notification') {
-      store?.recordNotification({ ...base, method: c.method, params: m.params, at: now() });
-    } else if (c.kind === 'response') {
-      const key = `${opposite(direction)}:${c.id}`;
-      const callId = this.pending.get(key);
-      if (callId === undefined) return;
-      this.pending.delete(key);
-      // A tool failure arrives as a successful JSON-RPC result with `isError: true`.
-      const toolError = (m.result as { isError?: unknown } | undefined)?.isError === true;
-      store?.recordResponse(callId, { result: m.result, error: m.error, isError: c.isError || toolError, endedAt: now() });
-    }
   }
 }
 

@@ -4,12 +4,12 @@
 
 ```
 Agent ──JSON-RPC──▶ AgentWall ──▶ MCP server (filesystem, github, db…)
-                       │
+                       │ policy · approvals · rate limits
                        ▼
                  audit log (SQLite)
 ```
 
-> Status: **phase 1 of 7.** Transparent stdio proxy + audit log. Next: a policy engine, tool-poisoning detection, prompt-injection scanning and redaction. See [Roadmap](#roadmap).
+> Status: **phase 2 of 7.** Transparent stdio proxy, audit log and policy engine. Next: tool-poisoning detection, prompt-injection scanning and redaction. See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -22,7 +22,8 @@ Put `agentwall run --` in front of any stdio MCP server command.
   "mcpServers": {
     "filesystem": {
       "command": "npx",
-      "args": ["-y", "agentwall-mcp", "run", "--name", "filesystem", "--",
+      "args": ["-y", "agentwall-mcp", "run", "--name", "filesystem",
+               "--policy", "/path/to/project/policy.yaml", "--",
                "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"]
     }
   }
@@ -33,22 +34,94 @@ Then look at what your agent did:
 
 ```
 $ agentwall logs
-TIME          SESSION   SERVER      DIR  CALL                       STATUS  MS
-09:38:44.247  c59239fd  filesystem  →    tools/list                 ok      9.0
-09:38:44.283  c59239fd  filesystem  →    tools/call read_text_file  ok      7.1
-09:38:44.292  c59239fd  filesystem  →    tools/call read_text_file  error   1.0
+TIME          SESSION   SERVER      DIR  CALL                            STATUS            RULE                 MS
+10:14:48.141  e91b71df  filesystem  →    tools/call read_text_file       ok                                     7.4
+10:14:48.150  e91b71df  filesystem  →    tools/call read_text_file       blocked (deny)    no-secrets           0.6
+10:14:48.151  e91b71df  filesystem  →    tools/call read_text_file       blocked (deny)    default              0.7
+10:14:48.152  e91b71df  filesystem  →    tools/call read_multiple_files  blocked (deny)    no-secrets           0.2
+10:14:48.153  e91b71df  filesystem  →    tools/call write_file           ok                                     4.2
 ```
 
 `agentwall logs --json` prints full arguments and results, one JSON object per line.
+
+## Policies
+
+A policy is a YAML file of firewall-style rules. Rules are checked **in order and the first match decides**: `allow`, `deny`, or `approve` (ask a person). A call that matches no rule gets the `default`. See [`examples/policies/filesystem.yaml`](examples/policies/filesystem.yaml) for a complete policy.
+
+```yaml
+version: 1
+default: deny              # allow | deny for calls no rule matches
+hide_denied_tools: true    # leave always-denied tools out of tools/list (default true)
+approval:
+  timeout: 2m              # unanswered approvals are denied after this
+
+rules:
+  - name: no-secrets
+    tool: "*"                          # tool name glob, or a list
+    server: "*"                        # server name glob (the --name you gave), default "*"
+    action: deny
+    reason: secrets stay private       # shown to the model
+    when:
+      path|paths: { glob: ["**/.env", "**/*.pem"] }
+
+  - name: read-project
+    tool: [read_text_file, list_directory]
+    action: allow
+    when:
+      path: { within: . }              # relative to this file's folder
+
+  - name: confirm-deletes
+    tool: delete_*
+    action: approve
+
+limits:
+  - name: write-burst
+    tool: [write_file, edit_file]
+    max: 30
+    per: 1m                            # sliding window
+```
+
+**Conditions** (`when`): every key is a dotted path into the tool's arguments (`options.recursive`). `a|b` checks each of those arguments that is present, and `$args` is the whole arguments object. Each operator in a condition must hold.
+
+| Operator | Holds when the value… |
+| --- | --- |
+| `within` / `not_within` | is a path inside / outside one of these folders, after resolving `~`, `..` and symlinks |
+| `glob` / `not_glob` | matches / does not match a glob (dotfiles included) |
+| `regex` / `not_regex` | matches / does not match a JavaScript regex (a leading `(?i)` works too) |
+| `equals`, `in` | equals the value / one of the values |
+| `max_length` | is a string of at most this many characters |
+| `exists` | is present (`true`) or absent (`false`) |
+| `schema` | is valid against a JSON Schema |
+
+A few rules keep a policy from being weaker than it looks:
+
+- **List arguments get the safe reading.** An `allow` rule needs every item to pass. A `deny` or `approve` rule fires if any item matches.
+- **A missing argument never satisfies a condition,** so an allow rule about `path` does not allow a call without a `path`.
+- **`within` resolves paths both ways.** A server that normalizes paths first and the kernel (which follows a symlink before `..`) can disagree about `project/link/../x`. The path must be inside under both readings.
+- **Unknown keys and operators are errors,** so a typo such as `globb` fails loudly instead of matching everything.
+- **Fail closed.** `agentwall run` will not start with an invalid policy. When the file changes, AgentWall reloads it and tells the client to refetch its tools. A broken edit keeps the last good policy.
+
+**Blocked calls** are answered by AgentWall with a tool error the model can read, for example `AgentWall blocked this call: secrets stay private (policy rule: no-secrets)`. The server never sees them.
+
+**Approvals.** When a rule says `approve`, AgentWall holds the call and asks a person in two ways at once. The first answer wins.
+
+1. In the agent's own UI, through [MCP elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation), if the client supports it.
+2. In the approval queue, from any terminal: `agentwall approvals`, then `agentwall approve 12` or `agentwall deny 12`. A desktop notification says when something is waiting (turn it off with `--no-notify`).
+
+If nobody answers within the timeout, the call is denied. If the agent cancels the call, it never reaches the server.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `agentwall run [--name N] [--db PATH] [--no-audit] -- <cmd> [args…]` | Runs `<cmd>` as the upstream MCP server and proxies stdin/stdout to it |
+| `agentwall run [--name N] [--policy FILE] [--db PATH] [--no-audit] [--no-notify] -- <cmd> [args…]` | Runs `<cmd>` as the upstream MCP server and proxies stdin/stdout to it |
 | `agentwall logs [--session ID] [--server N] [--limit 20] [--json]` | Shows recent calls from the audit log |
+| `agentwall policy check FILE` | Validates a policy and prints warnings |
+| `agentwall policy test FILE --tool T [--server S] [--args JSON]` | Shows what the policy would do with a call |
+| `agentwall approvals [--all]` | Lists calls waiting for approval |
+| `agentwall approve ID` / `agentwall deny ID` | Decides one |
 
-The audit log lives at `~/.agentwall/audit.db`, or wherever `$AGENTWALL_DB` points.
+The audit log and approval queue live in `~/.agentwall/audit.db`, or wherever `$AGENTWALL_DB` points. `$AGENTWALL_POLICY` sets a default policy file.
 
 ## Design notes
 
@@ -56,12 +129,14 @@ The audit log lives at `~/.agentwall/audit.db`, or wherever `$AGENTWALL_DB` poin
 - **Logging never breaks the session.** Audit failures are reported on stderr and the message is still forwarded. stdout carries only protocol traffic.
 - **Correct status for tool failures.** MCP reports a failed tool as a successful JSON-RPC result with `isError: true`. AgentWall logs those as `error`.
 - **Full environment passthrough.** The upstream server gets the same environment it would without AgentWall, so API tokens keep working.
+- **Transport-independent core.** Policy, approvals and auditing live in `Session`, which only sees lines from each side. The stdio proxy does framing and process handling. The HTTP mode in phase 5 will reuse `Session` unchanged.
+- **Versioned database.** Schema changes are numbered migrations (`PRAGMA user_version`), applied under a write lock so several proxies can start at once. Phase-1 audit logs are upgraded in place.
 - **Clean shutdown.** When the agent disconnects, the upstream's stdin is closed. It is sent SIGTERM after 5 s and SIGKILL after 7 s. AgentWall exits with the upstream's exit code once stdout has drained.
 
 ## Roadmap
 
 1. ✅ Transparent stdio proxy + SQLite audit log
-2. Policy engine: YAML allow/deny rules, argument rules (path globs, regex, JSON-schema), rate limits, human approval
+2. ✅ Policy engine: ordered allow/deny/approve rules, argument conditions, rate limits, approvals (elicitation + CLI queue), hot reload
 3. Tool-poisoning defense: scan tool descriptions and pin definition hashes so a "rug-pull" update gets caught
 4. Output scanning: prompt-injection detection (heuristics + a local classifier) and redaction of secrets and personal data
 5. Server mode: Streamable HTTP, several upstream servers, Postgres, dashboard

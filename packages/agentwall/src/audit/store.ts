@@ -15,11 +15,34 @@ export interface CallRow {
   params: string | null;
   result: string | null;
   error: string | null;
-  status: 'pending' | 'ok' | 'error';
+  status: 'pending' | 'ok' | 'error' | 'blocked';
   started_at: number;
   ended_at: number | null;
   latency_ms: number | null;
   truncated: number;
+  /** What the policy decided for a tools/call. */
+  decision: Decision | null;
+  rule: string | null;
+  reason: string | null;
+}
+
+export type Decision = 'allow' | 'deny' | 'approved' | 'rejected' | 'expired' | 'rate_limited';
+export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+
+export interface ApprovalRow {
+  id: number;
+  call_id: number | null;
+  session_id: string;
+  server: string;
+  tool: string;
+  args: string | null;
+  rule: string | null;
+  reason: string | null;
+  status: ApprovalStatus;
+  created_at: number;
+  expires_at: number;
+  decided_at: number | null;
+  decided_by: string | null;
 }
 
 export interface AuditOptions {
@@ -27,7 +50,10 @@ export interface AuditOptions {
   maxPayloadBytes?: number;
 }
 
-const SCHEMA = `
+/** Each entry upgrades the database by one version (PRAGMA user_version). Never edit a released entry. */
+const MIGRATIONS: string[] = [
+  // 1: phase 1, calls table
+  `
 CREATE TABLE IF NOT EXISTS calls (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id  TEXT    NOT NULL,
@@ -48,7 +74,30 @@ CREATE TABLE IF NOT EXISTS calls (
 );
 CREATE INDEX IF NOT EXISTS calls_session ON calls(session_id, started_at);
 CREATE INDEX IF NOT EXISTS calls_server  ON calls(server, started_at);
-`;
+`,
+  // 2: phase 2, policy decisions and the approval queue
+  `
+ALTER TABLE calls ADD COLUMN decision TEXT;
+ALTER TABLE calls ADD COLUMN rule TEXT;
+ALTER TABLE calls ADD COLUMN reason TEXT;
+CREATE TABLE approvals (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  call_id     INTEGER,
+  session_id  TEXT NOT NULL,
+  server      TEXT NOT NULL,
+  tool        TEXT NOT NULL,
+  args        TEXT,
+  rule        TEXT,
+  reason      TEXT,
+  status      TEXT NOT NULL,
+  created_at  REAL NOT NULL,
+  expires_at  REAL NOT NULL,
+  decided_at  REAL,
+  decided_by  TEXT
+);
+CREATE INDEX approvals_status ON approvals(status, created_at);
+`,
+];
 
 /** Append-only audit log of every MCP message that passes through the proxy. */
 export class AuditStore {
@@ -62,7 +111,9 @@ export class AuditStore {
     this.db = new Database(path);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
-    this.db.exec(SCHEMA);
+    // Proxies, the CLI and the dashboard share one file, so wait for locks instead of failing.
+    this.db.pragma('busy_timeout = 5000');
+    this.migrate();
     this.insert = this.db.prepare(`
       INSERT INTO calls (session_id, server, direction, kind, rpc_id, method, tool, params, status, started_at, ended_at, truncated)
       VALUES (@session_id, @server, @direction, @kind, @rpc_id, @method, @tool, @params, @status, @started_at, @ended_at, @truncated)`);
@@ -85,11 +136,11 @@ export class AuditStore {
     return Number(info.lastInsertRowid);
   }
 
-  recordResponse(callId: number, r: { result?: unknown; error?: unknown; isError: boolean; endedAt: number }): void {
+  recordResponse(callId: number, r: { result?: unknown; error?: unknown; isError: boolean; blocked?: boolean; endedAt: number }): void {
     const res = this.serialize(r.result);
     const err = this.serialize(r.error);
     this.complete.run({
-      id: callId, result: res.text, error: err.text, status: r.isError ? 'error' : 'ok',
+      id: callId, result: res.text, error: err.text, status: r.blocked ? 'blocked' : r.isError ? 'error' : 'ok',
       ended_at: r.endedAt, truncated: res.truncated | err.truncated,
     });
   }
@@ -112,8 +163,54 @@ export class AuditStore {
     return this.db.prepare(sql).all({ ...q }) as CallRow[];
   }
 
+  recordDecision(callId: number, d: { decision: Decision; rule?: string; reason?: string }): void {
+    this.db.prepare('UPDATE calls SET decision = ?, rule = ?, reason = ? WHERE id = ?')
+      .run(d.decision, d.rule ?? null, d.reason ?? null, callId);
+  }
+
+  createApproval(a: {
+    callId: number | undefined; sessionId: string; server: string; tool: string; args: unknown;
+    rule: string; reason: string | undefined; createdAt: number; expiresAt: number;
+  }): number {
+    const info = this.db.prepare(`
+      INSERT INTO approvals (call_id, session_id, server, tool, args, rule, reason, status, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`)
+      .run(a.callId ?? null, a.sessionId, a.server, a.tool, this.serialize(a.args).text, a.rule, a.reason ?? null, a.createdAt, a.expiresAt);
+    return Number(info.lastInsertRowid);
+  }
+
+  getApproval(id: number): ApprovalRow | undefined {
+    return this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id) as ApprovalRow | undefined;
+  }
+
+  /** Settle a pending approval. Returns false if someone else settled it first. */
+  decideApproval(id: number, status: Exclude<ApprovalStatus, 'pending'>, by: string, at = Date.now()): boolean {
+    return this.db.prepare(`UPDATE approvals SET status = ?, decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'`)
+      .run(status, by, at, id).changes === 1;
+  }
+
+  listApprovals(q: { status?: ApprovalStatus; limit?: number }): ApprovalRow[] {
+    return this.db.prepare(`SELECT * FROM approvals ${q.status ? 'WHERE status = @status' : ''} ORDER BY id DESC LIMIT @limit`)
+      .all({ status: q.status, limit: q.limit ?? 100 }) as ApprovalRow[];
+  }
+
   close(): void {
     if (this.db.open) this.db.close();
+  }
+
+  private migrate(): void {
+    const current = () => {
+      const v = this.db.pragma('user_version', { simple: true }) as number;
+      // Phase-1 databases have the calls table but no version number.
+      const legacy = v === 0 && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'calls'").get();
+      return legacy ? 1 : v;
+    };
+    if (current() >= MIGRATIONS.length) return;
+    // Read the version again under the write lock: another process may have just upgraded the file.
+    this.db.transaction(() => {
+      for (let v = current(); v < MIGRATIONS.length; v++) this.db.exec(MIGRATIONS[v]!);
+      this.db.pragma(`user_version = ${MIGRATIONS.length}`);
+    }).immediate();
   }
 
   private serialize(v: unknown): { text: string | null; truncated: 0 | 1 } {
