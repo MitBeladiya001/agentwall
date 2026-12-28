@@ -1,0 +1,35 @@
+{
+  "name": "agentwall-mcp",
+  "version": "0.1.0",
+  "description": "A security firewall for AI agents: a transparent MCP proxy with policies, injection scanning, redaction and an audit log.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agentwall": "dist/cli/index.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && vitest run",
+    "prepack": "cp ../../README.md ../../LICENSE .",
+    "postpack": "rm -f README.md LICENSE"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "better-sqlite3": "^13.2.0",
+    "commander": "^15.1.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

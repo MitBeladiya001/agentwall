@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.db
+*.db-*
+.agentwall/
+packages/agentwall/README.md
+packages/agentwall/LICENSE
