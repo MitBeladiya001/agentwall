@@ -9,7 +9,7 @@ Agent ──JSON-RPC──▶ AgentWall ──▶ MCP server (filesystem, github
                  audit log (SQLite)
 ```
 
-> Status: **phase 6 of 7.** Transparent stdio proxy, policy engine, tool-poisoning defense, output scanning/redaction, Streamable HTTP server mode with dashboard, and attack benchmark suite. Next: npm and Docker release. See [Roadmap](#roadmap).
+> Status: **phase 7 of 7 (complete).** Transparent stdio proxy, policy engine, tool-poisoning defense, output scanning/redaction, Streamable HTTP server mode with dashboard, attack benchmark suite, and npm/Docker release setup. See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -204,7 +204,27 @@ The audit log and approval queue live in `~/.agentwall/audit.db`, or wherever `$
 4. ✅ Output scanning: prompt-injection detection (heuristics + a local classifier) and redaction of secrets and personal data
 5. ✅ Server mode: Streamable HTTP, several upstream servers, Postgres, dashboard
 6. ✅ Benchmark: a public attack corpus with precision, recall and latency overhead
-7. Release on npm and as a Docker image
+7. ✅ Release on npm and as a Docker image
+
+## Docker & Release
+
+Run AgentWall in Docker (multi-stage `node:22-slim`, non-root `agentwall` user, persistent `/data` volume):
+
+```sh
+docker build -t agentwall .
+docker run --rm -p 127.0.0.1:8787:8787 \
+  -v agentwall-data:/data \
+  -v "$PWD/examples:/config:ro" \
+  agentwall serve --config /config/server/agentwall.yaml --host 0.0.0.0 --port 8787
+```
+
+Or use the included [`docker-compose.yml`](docker-compose.yml):
+
+```sh
+docker compose up -d
+```
+
+**Publishing a release.** Tagging `vX.Y.Z` (matching `packages/agentwall/package.json`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs `npm test` and `npm run bench:check`, publishes `agentwall-mcp` to npm with provenance (`NPM_TOKEN` secret required), and pushes multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/mitbeladiya001/agentwall`.
 
 ## Development
 

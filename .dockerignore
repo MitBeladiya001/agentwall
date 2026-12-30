@@ -1,0 +1,13 @@
+.git
+.github
+node_modules
+packages/*/node_modules
+packages/*/dist
+packages/*/test
+benchmarks
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.log

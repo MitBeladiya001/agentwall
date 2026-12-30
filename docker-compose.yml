@@ -1,0 +1,22 @@
+services:
+  agentwall:
+    build: .
+    image: ghcr.io/mitbeladiya001/agentwall:latest
+    command: ["serve", "--config", "/config/agentwall.yaml", "--host", "0.0.0.0", "--port", "8787"]
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      AGENTWALL_DB: /data/audit.db
+      # AGENTWALL_TOKEN: change-me
+    volumes:
+      - agentwall-data:/data
+      - ./examples:/config:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  agentwall-data:

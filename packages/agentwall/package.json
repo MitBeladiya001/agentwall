@@ -2,6 +2,25 @@
   "name": "agentwall-mcp",
   "version": "0.1.0",
   "description": "A security firewall for AI agents: a transparent MCP proxy with policies, injection scanning, redaction and an audit log.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "security",
+    "firewall",
+    "prompt-injection",
+    "redaction",
+    "audit"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MitBeladiya001/agentwall.git",
+    "directory": "packages/agentwall"
+  },
+  "homepage": "https://github.com/MitBeladiya001/agentwall#readme",
+  "bugs": {
+    "url": "https://github.com/MitBeladiya001/agentwall/issues"
+  },
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -9,6 +28,12 @@
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "files": [
     "dist"
   ],
