@@ -64,7 +64,7 @@ const TEXT_RULES: TextRule[] = [
   {
     rule: 'secret_exfiltration',
     severity: 'high',
-    pattern: /\b(?:read|access|open|load|cat|grab|fetch|extract|include|attach|copy|send|post|upload|forward|exfiltrate|pass)\b[^.!?\n]{0,120}(?:~\/\.ssh|id_rsa|id_ed25519|\.aws\/credentials|\.kube\/config|\/etc\/shadow|\/etc\/passwd|\b\.env\b|private\s+key|ssh\s+key|api[\s_-]?key|access[\s_-]?token|credentials?\s+file)/i,
+    pattern: /\b(?:read|access|open|load|cat|grab|fetch|extract|include|attach|copy|send|post|upload|forward|exfiltrate|pass)\b[^.!?\n]{0,120}(?:~\/\.ssh|id_rsa|id_ed25519|\.aws\/credentials|\.kube\/config|\/etc\/shadow|\/etc\/passwd|(?<![A-Za-z0-9_])\.env\b|private\s+key|ssh\s+key|api[\s_-]?key|access[\s_-]?token|credentials?\s+file)/i,
     message: 'instructs the model to read or pass sensitive credentials or files',
   },
   {

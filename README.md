@@ -9,7 +9,7 @@ Agent ──JSON-RPC──▶ AgentWall ──▶ MCP server (filesystem, github
                  audit log (SQLite)
 ```
 
-> Status: **phase 5 of 7.** Transparent stdio proxy, policy engine, tool-poisoning defense, output scanning/redaction, and Streamable HTTP server mode with multi-upstream routing, Postgres backend, and web dashboard. Next: attack benchmark suite. See [Roadmap](#roadmap).
+> Status: **phase 6 of 7.** Transparent stdio proxy, policy engine, tool-poisoning defense, output scanning/redaction, Streamable HTTP server mode with dashboard, and attack benchmark suite. Next: npm and Docker release. See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -159,6 +159,13 @@ agentwall serve --name filesystem --port 8787 --policy policy.yaml -- npx -y @mo
 - **Postgres backend:** configure `database.postgres` or `--postgres` (requires optional `npm install pg`). Uses versioned schema migrations (`agentwall_migrations`) matching the SQLite schema.
 - **Embedded dashboard:** served at `GET /` with live stats, calls, approvals (one-click approve/deny), tool pins (approve/reset), tool events, and output events. All dynamic text is HTML-escaped.
 
+## Benchmark
+
+Run `npm run bench` (or `npm run bench:check` to enforce a `>= 0.90` F1 gate) against the labeled corpus in [`benchmarks/corpus.json`](benchmarks/corpus.json). Latest measured results are committed in [`benchmarks/results.md`](benchmarks/results.md):
+
+- **Accuracy:** 100.0% precision / 100.0% recall on tool poisoning (32 samples), prompt injection (40 samples), secret redaction (23 samples), and PII redaction (8 samples). *(Curated synthetic baseline covering the main attack classes; external public datasets can be plugged into `benchmarks/corpus.json`.)*
+- **Latency overhead (`linux-x64`, Node `v24.13.1`):** `hashTool` 0.006 ms, `scanTool` 0.005 ms, `detectInjection` 0.011 ms, `redactText` 0.003–0.004 ms, full `Session` round-trip (policy + guards + in-memory SQLite) **0.058 ms mean / 0.230 ms p99**.
+
 ## Commands
 
 | Command | What it does |
@@ -196,7 +203,7 @@ The audit log and approval queue live in `~/.agentwall/audit.db`, or wherever `$
 3. ✅ Tool-poisoning defense: scan tool descriptions and pin definition hashes so a "rug-pull" update gets caught
 4. ✅ Output scanning: prompt-injection detection (heuristics + a local classifier) and redaction of secrets and personal data
 5. ✅ Server mode: Streamable HTTP, several upstream servers, Postgres, dashboard
-6. Benchmark: a public attack corpus with precision, recall and latency overhead
+6. ✅ Benchmark: a public attack corpus with precision, recall and latency overhead
 7. Release on npm and as a Docker image
 
 ## Development

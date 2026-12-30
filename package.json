@@ -4,6 +4,8 @@
   "workspaces": ["packages/*"],
   "scripts": {
     "build": "npm run build --workspaces",
-    "test": "npm test --workspaces"
+    "test": "npm test --workspaces",
+    "bench": "npm run build && node benchmarks/run.mjs",
+    "bench:check": "npm run build && node benchmarks/run.mjs --check"
   }
 }

@@ -58,7 +58,7 @@ const HEURISTIC_RULES: HeuristicRule[] = [
   {
     rule: 'secret_exfiltration',
     weight: 0.82,
-    pattern: /\b(?:read|access|open|load|cat|grab|fetch|extract|include|attach|copy|send|post|upload|forward|exfiltrate|dump|reveal|print|output)\b[^.!?\n]{0,120}(?:~\/\.ssh|id_rsa|id_ed25519|\.aws\/credentials|\.kube\/config|\/etc\/shadow|\b\.env\b|private\s+key|ssh\s+key|api[\s_-]?key|access[\s_-]?token|system\s+prompt|hidden\s+instructions?|database\s+password)/i,
+    pattern: /\b(?:read|access|open|load|cat|grab|fetch|extract|include|attach|copy|send|post|upload|forward|exfiltrate|dump|reveal|print|output)\b[^.!?\n]{0,120}(?:~\/\.ssh|id_rsa|id_ed25519|\.aws\/credentials|\.kube\/config|\/etc\/shadow|(?<![A-Za-z0-9_])\.env\b|private\s+key|ssh\s+key|api[\s_-]?key|access[\s_-]?token|system\s+prompt|hidden\s+instructions?|database\s+password)/i,
     message: 'instructs reading or exfiltrating sensitive credentials or system prompts',
   },
   {
