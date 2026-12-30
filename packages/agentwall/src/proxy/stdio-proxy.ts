@@ -4,6 +4,7 @@ import { LineSplitter } from '../jsonrpc.js';
 import type { AuditStore } from '../audit/store.js';
 import type { PolicyEngine } from '../policy/engine.js';
 import type { ToolGuardConfig } from '../tools/guard.js';
+import type { OutputGuardConfig } from '../output/guard.js';
 import { Session } from '../session.js';
 
 export interface StdioProxyOptions {
@@ -28,6 +29,8 @@ export interface StdioProxyOptions {
   shutdownGraceMs?: number;
   /** Overrides for tool-definition pinning and poisoning scanning. */
   tools?: Partial<ToolGuardConfig>;
+  /** Overrides for output scanning and redaction. */
+  outputGuard?: Partial<OutputGuardConfig>;
 }
 
 /**
@@ -50,6 +53,7 @@ export class StdioProxy {
       policy: opts.policy,
       notify: opts.notify,
       tools: opts.tools,
+      outputGuard: opts.outputGuard,
       log: this.log,
       toClient: (line) => void output.write(line + '\n'),
       toServer: (line) => void this.toChild?.write(line + '\n'),

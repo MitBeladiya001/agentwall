@@ -5,3 +5,7 @@ export { deriveServerName } from './name.js';
 export { canonicalJson, hashTool, diffTools, type ToolDiff } from './tools/hash.js';
 export { scanTool, maxSeverity, meetsSeverity, type Severity, type ToolFinding } from './tools/scan.js';
 export { ToolGuard, DEFAULT_TOOL_GUARD_CONFIG, type ToolGuardConfig, type GuardAction } from './tools/guard.js';
+export { redactText, type RedactOptions, type RedactionCategory, type RedactionFinding, type RedactionResult } from './output/redact.js';
+export { InjectionClassifier, defaultClassifier, type TrainingSample } from './output/classifier.js';
+export { detectInjection, type DetectInjectionOptions, type InjectionFinding, type InjectionLabel, type InjectionScanResult } from './output/injection.js';
+export { OutputGuard, DEFAULT_OUTPUT_GUARD_CONFIG, type OutputGuardConfig, type OnInjectionAction } from './output/guard.js';

@@ -127,6 +127,40 @@ describe('AuditStore tool pins and events', () => {
   });
 });
 
+describe('AuditStore output events', () => {
+  it('upgrades a phase-3 database in place and records output events', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const Database = (await import('better-sqlite3')).default;
+    const dir = mkdtempSync(join(tmpdir(), 'agentwall-mig3-'));
+    const file = join(dir, 'v3.db');
+    const old = new Database(file);
+    old.exec(`CREATE TABLE calls (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, server TEXT NOT NULL,
+      direction TEXT NOT NULL, kind TEXT NOT NULL, rpc_id TEXT, method TEXT NOT NULL, tool TEXT, params TEXT, result TEXT,
+      error TEXT, status TEXT NOT NULL, started_at REAL NOT NULL, ended_at REAL, latency_ms REAL, truncated INTEGER NOT NULL DEFAULT 0,
+      decision TEXT, rule TEXT, reason TEXT);
+      CREATE TABLE approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, call_id INTEGER, session_id TEXT NOT NULL, server TEXT NOT NULL,
+      tool TEXT NOT NULL, args TEXT, rule TEXT, reason TEXT, status TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+      decided_at REAL, decided_by TEXT);
+      CREATE TABLE tool_pins (server TEXT NOT NULL, tool TEXT NOT NULL, hash TEXT NOT NULL, definition TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pinned', first_seen REAL NOT NULL, last_seen REAL NOT NULL, changed_at REAL,
+      pending_hash TEXT, pending_definition TEXT, PRIMARY KEY (server, tool));
+      CREATE TABLE tool_events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, server TEXT NOT NULL, tool TEXT NOT NULL,
+      kind TEXT NOT NULL, severity TEXT, hash TEXT, prev_hash TEXT, findings TEXT, action TEXT NOT NULL, created_at REAL NOT NULL);
+      PRAGMA user_version = 3;
+      INSERT INTO tool_pins (server, tool, hash, definition, first_seen, last_seen) VALUES ('fs', 'read', 'h1', '{}', 1, 1);`);
+    old.close();
+
+    store = new AuditStore(file);
+    expect(store.getToolPin('fs', 'read')).toMatchObject({ hash: 'h1', status: 'pinned' });
+    store.recordOutputEvent({ callId: 1, sessionId: 's', server: 'fs', tool: 'read', kind: 'injection', severity: 'high', score: 0.91, findings: [{ rule: 'instruction_override' }], action: 'block', at: 10 });
+    expect(store.listOutputEvents({ server: 'fs', kind: 'injection' })).toHaveLength(1);
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 describe('AuditStore decisions and approvals', () => {
   it('records the policy decision and blocked calls', () => {
     store = new AuditStore(':memory:');

@@ -3,7 +3,7 @@ import { Command, Option } from 'commander';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { AuditStore, type ApprovalRow, type CallRow, type ToolEventKind, type ToolEventRow, type ToolPinRow } from '../audit/store.js';
+import { AuditStore, type ApprovalRow, type CallRow, type OutputEventKind, type OutputEventRow, type ToolEventKind, type ToolEventRow, type ToolPinRow } from '../audit/store.js';
 import { StdioProxy } from '../proxy/stdio-proxy.js';
 import { deriveServerName } from '../name.js';
 import { loadPolicyFile } from '../policy/load.js';
@@ -39,8 +39,14 @@ program
   .option('--no-notify', 'no desktop notification when a call waits for approval')
   .option('--no-pin', 'do not pin tool definition hashes (disables rug-pull detection)')
   .option('--no-scan', 'do not scan tool descriptions for poisoning')
+  .option('--no-output-scan', 'do not scan tool outputs for prompt injections')
+  .option('--no-redact', 'do not redact secrets from tool outputs')
+  .option('--redact-pii', 'also redact PII (emails, phone numbers, SSNs, credit cards) from tool outputs')
   .passThroughOptions()
-  .action(async (command: string, args: string[], o: { name?: string; db?: string; policy?: string; audit: boolean; notify: boolean; pin: boolean; scan: boolean }) => {
+  .action(async (command: string, args: string[], o: {
+    name?: string; db?: string; policy?: string; audit: boolean; notify: boolean;
+    pin: boolean; scan: boolean; outputScan: boolean; redact: boolean; redactPii?: boolean;
+  }) => {
     // Fail closed: a policy that does not load stops AgentWall before the agent can use the server.
     const policyFile = o.policy ?? process.env.AGENTWALL_POLICY;
     let engine = policyFile ? new PolicyEngine(loadPolicyFile(policyFile)) : undefined;
@@ -58,11 +64,17 @@ program
       ...(o.pin ? {} : { pin: false }),
       ...(o.scan ? {} : { scan: false }),
     };
+    const outputOverride = {
+      ...(o.outputScan ? {} : { scan: false }),
+      ...(o.redact ? {} : { redactSecrets: false }),
+      ...(o.redactPii ? { redactPii: true } : {}),
+    };
     const proxy = new StdioProxy({
       command, args, serverName: o.name ?? deriveServerName(command, args), audit,
       policy: () => engine,
       notify: o.notify ? desktopNotify : undefined,
       tools: toolsOverride,
+      outputGuard: outputOverride,
     });
     if (policyFile) {
       watchPolicy(policyFile, (p) => {
@@ -299,6 +311,52 @@ function formatToolEvents(rows: ToolEventRow[]): string {
       : r.kind === 'poisoned' && r.findings
         ? (() => { try { return (JSON.parse(r.findings) as { rule: string }[]).map((f) => f.rule).join(', '); } catch { return ''; } })()
         : r.hash ? r.hash.slice(0, 12) : '',
+  ]);
+  const widths = head.map((h, i) => Math.max(h.length, ...body.map((b) => b[i]!.length)));
+  return [head, ...body].map((cols) => cols.map((c, i) => c.padEnd(widths[i]!)).join('  ').trimEnd()).join('\n');
+}
+
+program
+  .command('outputs')
+  .description('Show prompt-injection detection and secret/PII redaction events')
+  .option('--db <path>', 'audit database')
+  .option('--server <name>', 'only this server')
+  .option('--tool <name>', 'only this tool')
+  .option('--kind <kind>', 'only this kind (injection, redaction)')
+  .addOption(new Option('-l, --limit <n>', 'how many rows').default(30).argParser((v) => parseInt(v, 10)))
+  .option('--json', 'print JSON lines with full findings')
+  .action((o: { db?: string; server?: string; tool?: string; kind?: string; limit: number; json?: boolean }) => {
+    const store = openStore(o.db ?? defaultDb());
+    const rows = store.listOutputEvents({ server: o.server, tool: o.tool, kind: o.kind as OutputEventKind | undefined, limit: o.limit }).reverse();
+    store.close();
+    if (o.json) {
+      for (const r of rows) process.stdout.write(JSON.stringify(r) + '\n');
+      return;
+    }
+    if (!rows.length) return void process.stdout.write('No output events logged yet.\n');
+    process.stdout.write(formatOutputEvents(rows) + '\n');
+  });
+
+function formatOutputEvents(rows: OutputEventRow[]): string {
+  const head = ['TIME', 'SERVER', 'TOOL', 'EVENT', 'SEVERITY', 'SCORE', 'ACTION', 'DETAIL'];
+  const body = rows.map((r) => [
+    new Date(r.created_at).toISOString().slice(11, 23),
+    r.server,
+    r.tool ?? '',
+    r.kind,
+    r.severity ?? '',
+    r.score !== null ? r.score.toFixed(2) : '',
+    r.action,
+    r.findings
+      ? (() => {
+          try {
+            const arr = JSON.parse(r.findings) as { rule: string; count?: number }[];
+            return arr.map((f) => (f.count ? `${f.rule}×${f.count}` : f.rule)).join(', ');
+          } catch {
+            return '';
+          }
+        })()
+      : '',
   ]);
   const widths = head.map((h, i) => Math.max(h.length, ...body.map((b) => b[i]!.length)));
   return [head, ...body].map((cols) => cols.map((c, i) => c.padEnd(widths[i]!)).join('  ').trimEnd()).join('\n');

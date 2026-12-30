@@ -4,6 +4,7 @@ import { classify, type RpcId } from './jsonrpc.js';
 import type { AuditStore, Decision as LoggedDecision, Direction } from './audit/store.js';
 import type { PolicyEngine } from './policy/engine.js';
 import { DEFAULT_TOOL_GUARD_CONFIG, ToolGuard, type ToolGuardConfig } from './tools/guard.js';
+import { DEFAULT_OUTPUT_GUARD_CONFIG, OutputGuard, type OutputGuardConfig } from './output/guard.js';
 
 export interface SessionOptions {
   /** Name of the upstream server, used in policies and the audit log. */
@@ -21,6 +22,8 @@ export interface SessionOptions {
   approvalPollMs?: number;
   /** Overrides for tool-definition pinning and poisoning scanning (e.g. --no-pin, --no-scan). */
   tools?: Partial<ToolGuardConfig>;
+  /** Overrides for output scanning and redaction (e.g. --no-output-scan, --no-redact, --redact-pii). */
+  outputGuard?: Partial<OutputGuardConfig>;
 }
 
 type Outcome = 'approved' | 'denied' | 'expired' | 'cancelled' | 'unavailable';
@@ -35,8 +38,8 @@ const ELICIT_PREFIX = 'agentwall-ask-';
 export class Session {
   readonly sessionId: string;
   private readonly log: (m: string) => void;
-  /** `${direction}:${rpcId}` → audit row id and method of an open request */
-  private open = new Map<string, { callId?: number; method: string }>();
+  /** `${direction}:${rpcId}` → audit row id, method, and tool name of an open request */
+  private open = new Map<string, { callId?: number; method: string; tool?: string }>();
   /** tools/call requests waiting for approval, by client request id */
   private held = new Map<string, () => void>();
   /** our elicitation requests to the client, by id */
@@ -46,11 +49,13 @@ export class Session {
   private initialized = false;
   private closed = false;
   private readonly guard: ToolGuard;
+  private readonly outputGuard: OutputGuard;
 
   constructor(private readonly o: SessionOptions) {
     this.sessionId = o.sessionId ?? randomUUID();
     this.log = o.log ?? ((m) => process.stderr.write(`[agentwall] ${m}\n`));
     this.guard = new ToolGuard({ audit: o.audit, sessionId: this.sessionId, log: this.log, notify: o.notify });
+    this.outputGuard = new OutputGuard({ audit: o.audit, sessionId: this.sessionId, log: this.log, notify: o.notify });
   }
 
   /** A line from the agent. The promise settles once the line has been forwarded or answered. */
@@ -91,12 +96,33 @@ export class Session {
       return this.o.toClient(line);
     }
     const c = classify(msg);
+    let blockedOutput = false;
     if (c.kind === 'response') {
       const req = this.open.get(`client_to_server:${c.id}`);
       if (req?.method === 'initialize') this.initialized = true;
       if (req?.method === 'tools/list') line = this.filterTools(msg) ?? line;
+      if (req?.method === 'tools/call') {
+        const out = this.outputGuard.inspectResponse(msg, {
+          server: this.o.serverName,
+          tool: req.tool,
+          callId: req.callId,
+          config: this.outputConfig(this.o.policy?.()),
+        });
+        if (out.modified) line = JSON.stringify(msg);
+        if (out.blocked) {
+          blockedOutput = true;
+          if (req.callId !== undefined) {
+            const callId = req.callId;
+            this.audit((a) => a.recordDecision(callId, {
+              decision: 'output_injection',
+              rule: 'output_injection',
+              reason: `score ${out.injection?.score.toFixed(2) ?? ''}`,
+            }));
+          }
+        }
+      }
     }
-    this.record('server_to_client', c, msg);
+    this.record('server_to_client', c, msg, blockedOutput);
     this.o.toClient(line);
   }
 
@@ -269,10 +295,15 @@ export class Session {
     return { ...DEFAULT_TOOL_GUARD_CONFIG, ...engine?.policy.tools, ...this.o.tools };
   }
 
-  private record(direction: Direction, c: ReturnType<typeof classify>, msg: any): number | undefined {
+  private outputConfig(engine: PolicyEngine | undefined): OutputGuardConfig {
+    return { ...DEFAULT_OUTPUT_GUARD_CONFIG, ...engine?.policy.output, ...this.o.outputGuard };
+  }
+
+  private record(direction: Direction, c: ReturnType<typeof classify>, msg: any, blocked = false): number | undefined {
     if (c.kind === 'request') {
       const callId = this.audit((a) => a.recordRequest({ ...this.base(direction), rpcId: c.id, method: c.method, params: msg.params, startedAt: now() }));
-      this.open.set(`${direction}:${c.id}`, { callId, method: c.method });
+      const tool = c.method === 'tools/call' && typeof msg.params?.name === 'string' ? msg.params.name : undefined;
+      this.open.set(`${direction}:${c.id}`, { callId, method: c.method, tool });
       return callId;
     }
     if (c.kind === 'notification') {
@@ -286,7 +317,7 @@ export class Session {
       const isError = c.isError || msg.result?.isError === true;
       if (req.callId !== undefined) {
         const callId = req.callId;
-        this.audit((a) => a.recordResponse(callId, { result: msg.result, error: msg.error, isError, endedAt: now() }));
+        this.audit((a) => a.recordResponse(callId, { result: msg.result, error: msg.error, isError, blocked, endedAt: now() }));
       }
     }
     return undefined;

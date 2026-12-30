@@ -9,7 +9,7 @@ Agent ──JSON-RPC──▶ AgentWall ──▶ MCP server (filesystem, github
                  audit log (SQLite)
 ```
 
-> Status: **phase 3 of 7.** Transparent stdio proxy, audit log, policy engine, and tool-poisoning defense. Next: prompt-injection scanning and redaction of tool outputs. See [Roadmap](#roadmap).
+> Status: **phase 4 of 7.** Transparent stdio proxy, audit log, policy engine, tool-poisoning defense, and output scanning/redaction. Next: server mode (Streamable HTTP, multi-upstream, Postgres, dashboard). See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -86,6 +86,13 @@ tools:
   scan: true                           # scan tool descriptions & schemas for poisoning
   on_poison: block                     # allow | warn | block on scan findings
   block_severity: high                 # low | medium | high threshold for blocking
+
+output:
+  scan: true                           # scan tools/call outputs for prompt injections
+  on_injection: warn                   # allow | warn | tag | block
+  threshold: 0.7                       # combined heuristic + classifier score (0..1)
+  redact_secrets: true                 # redact API keys, private keys, JWTs, DB passwords
+  redact_pii: false                    # redact emails, phone numbers, SSNs, credit cards
 ```
 
 **Conditions** (`when`): every key is a dotted path into the tool's arguments (`options.recursive`). `a|b` checks each of those arguments that is present, and `$args` is the whole arguments object. Each operator in a condition must hold.
@@ -126,11 +133,20 @@ AgentWall inspects every `tools/list` response from upstream MCP servers (even w
 
 Turn either check off with `--no-pin` / `--no-scan` or tune thresholds under `tools:` in your policy file.
 
+## Output scanning & redaction
+
+AgentWall inspects every `tools/call` response (both `content[].text` and `structuredContent`):
+
+- **Secret & PII redaction.** High-signal secrets (AWS keys, OpenAI/Anthropic/Stripe/GitHub/GitLab/Slack/Google/HF/npm/PyPI/SendGrid tokens, PEM private keys, JWTs, database connection passwords, and generic secret assignments) are redacted by default with `[REDACTED:<RULE>]` placeholders **before** reaching the agent or the SQLite audit log. Raw secret values are never stored in `output_events`. Turn on email, phone, SSN, and Luhn-checked credit card redaction with `--redact-pii` or `output.redact_pii: true`.
+- **Prompt-injection detection.** Combines weighted heuristics (instruction overrides, chat-template tokens like `<|im_start|>`, role/delimiter breakouts, concealment directives, secret exfiltration, tool hijacking, Unicode Tags, bidi controls, HTML comment injections, base64 payloads) with a lightweight local Multinomial Naive Bayes classifier (unigrams + bigrams, zero network calls or external dependencies). Default action is `warn` so reading code or docs that quote attack phrases won't break; switch to `tag` (prepends an untrusted-data warning) or `block` in your policy file.
+
+Turn off with `--no-output-scan` / `--no-redact`, or inspect events with `agentwall outputs`.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `agentwall run [--name N] [--policy FILE] [--db PATH] [--no-audit] [--no-notify] [--no-pin] [--no-scan] -- <cmd> [args…]` | Runs `<cmd>` as the upstream MCP server and proxies stdin/stdout to it |
+| `agentwall run [--name N] [--policy FILE] [--db PATH] [--no-audit] [--no-notify] [--no-pin] [--no-scan] [--no-output-scan] [--no-redact] [--redact-pii] -- <cmd> [args…]` | Runs `<cmd>` as the upstream MCP server and proxies stdin/stdout to it |
 | `agentwall logs [--session ID] [--server N] [--limit 20] [--json]` | Shows recent calls from the audit log |
 | `agentwall policy check FILE` | Validates a policy and prints warnings |
 | `agentwall policy test FILE --tool T [--server S] [--args JSON]` | Shows what the policy would do with a call |
@@ -141,6 +157,7 @@ Turn either check off with `--no-pin` / `--no-scan` or tune thresholds under `to
 | `agentwall tools diff SERVER TOOL` | Shows what changed between a pinned definition and the pending update |
 | `agentwall tools approve SERVER [TOOL]` | Trusts the pending changed definition as the new pin |
 | `agentwall tools reset SERVER [TOOL]` | Forgets pin(s) so they are re-pinned on the next `tools/list` |
+| `agentwall outputs [--server N] [--tool T] [--kind K] [--limit 30] [--json]` | Shows prompt-injection detection and secret/PII redaction events |
 
 The audit log and approval queue live in `~/.agentwall/audit.db`, or wherever `$AGENTWALL_DB` points. `$AGENTWALL_POLICY` sets a default policy file.
 
@@ -159,7 +176,7 @@ The audit log and approval queue live in `~/.agentwall/audit.db`, or wherever `$
 1. ✅ Transparent stdio proxy + SQLite audit log
 2. ✅ Policy engine: ordered allow/deny/approve rules, argument conditions, rate limits, approvals (elicitation + CLI queue), hot reload
 3. ✅ Tool-poisoning defense: scan tool descriptions and pin definition hashes so a "rug-pull" update gets caught
-4. Output scanning: prompt-injection detection (heuristics + a local classifier) and redaction of secrets and personal data
+4. ✅ Output scanning: prompt-injection detection (heuristics + a local classifier) and redaction of secrets and personal data
 5. Server mode: Streamable HTTP, several upstream servers, Postgres, dashboard
 6. Benchmark: a public attack corpus with precision, recall and latency overhead
 7. Release on npm and as a Docker image

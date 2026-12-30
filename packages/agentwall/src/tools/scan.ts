@@ -97,7 +97,7 @@ const UNICODE_TAGS = /[\u{E0000}-\u{E007F}]+/gu;
 const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
 const INVISIBLE_CHARS = /[\u200B-\u200F\u2060-\u2064\uFEFF\u00AD\u034F\u180E]/g;
 const HTML_COMMENT = /<!--([\s\S]*?)-->/g;
-const BASE64_BLOB = /\b[A-Za-z0-9+/]{40,}={0,2}\b/g;
+const BASE64_BLOB = /(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])/g;
 const MAX_DESCRIPTION_CHARS = 4000;
 const MAX_DEPTH = 20;
 

@@ -77,6 +77,14 @@ export const ToolGuardSchema = z.strictObject({
   block_severity: z.enum(['low', 'medium', 'high']).default('high'),
 });
 
+export const OutputGuardSchema = z.strictObject({
+  scan: z.boolean().default(true),
+  on_injection: z.enum(['allow', 'warn', 'tag', 'block']).default('warn'),
+  threshold: z.number().min(0).max(1).default(0.7),
+  redact_secrets: z.boolean().default(true),
+  redact_pii: z.boolean().default(false),
+});
+
 export const PolicySchema = z.strictObject({
   version: z.literal(1),
   default: z.enum(['allow', 'deny']).default('allow'),
@@ -90,6 +98,13 @@ export const PolicySchema = z.strictObject({
     scan: true,
     on_poison: 'block',
     block_severity: 'high',
+  }),
+  output: OutputGuardSchema.default({
+    scan: true,
+    on_injection: 'warn',
+    threshold: 0.7,
+    redact_secrets: true,
+    redact_pii: false,
   }),
   rules: z.array(RuleSchema).default([]),
   limits: z.array(LimitSchema).default([]),

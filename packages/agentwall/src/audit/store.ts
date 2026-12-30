@@ -26,11 +26,27 @@ export interface CallRow {
   reason: string | null;
 }
 
-export type Decision = 'allow' | 'deny' | 'approved' | 'rejected' | 'expired' | 'rate_limited' | 'rug_pull' | 'poisoned';
+export type Decision = 'allow' | 'deny' | 'approved' | 'rejected' | 'expired' | 'rate_limited' | 'rug_pull' | 'poisoned' | 'output_injection';
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
 export type ToolPinStatus = 'pinned' | 'changed';
 export type ToolEventKind = 'new' | 'rug_pull' | 'poisoned' | 'approved' | 'restored' | 'reset';
 export type ToolEventAction = 'allow' | 'warn' | 'block' | 'approve';
+export type OutputEventKind = 'injection' | 'redaction';
+export type OutputEventAction = 'warn' | 'redact' | 'tag' | 'block';
+
+export interface OutputEventRow {
+  id: number;
+  call_id: number | null;
+  session_id: string | null;
+  server: string;
+  tool: string | null;
+  kind: OutputEventKind;
+  severity: string | null;
+  score: number | null;
+  findings: string | null;
+  action: OutputEventAction;
+  created_at: number;
+}
 
 export interface ToolPinRow {
   server: string;
@@ -156,6 +172,23 @@ CREATE TABLE tool_events (
   created_at REAL NOT NULL
 );
 CREATE INDEX tool_events_server ON tool_events(server, tool, created_at);
+`,
+  // 4: phase 4, output scanning and redaction events
+  `
+CREATE TABLE output_events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  call_id    INTEGER,
+  session_id TEXT,
+  server     TEXT NOT NULL,
+  tool       TEXT,
+  kind       TEXT NOT NULL,
+  severity   TEXT,
+  score      REAL,
+  findings   TEXT,
+  action     TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX output_events_server ON output_events(server, created_at);
 `,
 ];
 
@@ -332,6 +365,31 @@ export class AuditStore {
     const sql = `SELECT * FROM tool_events ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
                  ORDER BY created_at DESC, id DESC LIMIT @limit`;
     return this.db.prepare(sql).all({ ...q, limit: q.limit ?? 50 }) as ToolEventRow[];
+  }
+
+  recordOutputEvent(e: {
+    callId?: number; sessionId?: string; server: string; tool?: string; kind: OutputEventKind;
+    severity?: string; score?: number; findings?: unknown; action: OutputEventAction; at: number;
+  }): number {
+    const info = this.db.prepare(`
+      INSERT INTO output_events (call_id, session_id, server, tool, kind, severity, score, findings, action, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        e.callId ?? null, e.sessionId ?? null, e.server, e.tool ?? null, e.kind,
+        e.severity ?? null, e.score ?? null, e.findings !== undefined ? this.serialize(e.findings).text : null,
+        e.action, e.at,
+      );
+    return Number(info.lastInsertRowid);
+  }
+
+  listOutputEvents(q: { server?: string; tool?: string; kind?: OutputEventKind; limit?: number } = {}): OutputEventRow[] {
+    const where: string[] = [];
+    if (q.server) where.push('server = @server');
+    if (q.tool) where.push('tool = @tool');
+    if (q.kind) where.push('kind = @kind');
+    const sql = `SELECT * FROM output_events ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+                 ORDER BY created_at DESC, id DESC LIMIT @limit`;
+    return this.db.prepare(sql).all({ ...q, limit: q.limit ?? 50 }) as OutputEventRow[];
   }
 
   close(): void {

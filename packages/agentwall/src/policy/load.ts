@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { PolicySchema, compileRegex, parseDuration, type Action, type Condition } from './schema.js';
 import { isInside, pathCandidates, resolveRoot } from './paths.js';
 import type { ToolGuardConfig } from '../tools/guard.js';
+import type { OutputGuardConfig } from '../output/guard.js';
 
 export class PolicyError extends Error {
   constructor(readonly issues: string[], readonly file?: string) {
@@ -46,6 +47,7 @@ export interface CompiledPolicy {
   hideDeniedTools: boolean;
   approval: { timeoutMs: number };
   tools: ToolGuardConfig;
+  output: OutputGuardConfig;
   rules: CompiledRule[];
   limits: CompiledLimit[];
   /** Hints such as "this glob looks like a path; use within". */
@@ -106,6 +108,13 @@ export function parsePolicy(text: string, opts: ParseOptions): CompiledPolicy {
       scan: p.tools.scan,
       onPoison: p.tools.on_poison,
       blockSeverity: p.tools.block_severity,
+    },
+    output: {
+      scan: p.output.scan,
+      onInjection: p.output.on_injection,
+      threshold: p.output.threshold,
+      redactSecrets: p.output.redact_secrets,
+      redactPii: p.output.redact_pii,
     },
     rules,
     limits: p.limits.map((l, i) => ({
