@@ -26,8 +26,38 @@ export interface CallRow {
   reason: string | null;
 }
 
-export type Decision = 'allow' | 'deny' | 'approved' | 'rejected' | 'expired' | 'rate_limited';
+export type Decision = 'allow' | 'deny' | 'approved' | 'rejected' | 'expired' | 'rate_limited' | 'rug_pull' | 'poisoned';
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+export type ToolPinStatus = 'pinned' | 'changed';
+export type ToolEventKind = 'new' | 'rug_pull' | 'poisoned' | 'approved' | 'restored' | 'reset';
+export type ToolEventAction = 'allow' | 'warn' | 'block' | 'approve';
+
+export interface ToolPinRow {
+  server: string;
+  tool: string;
+  hash: string;
+  definition: string;
+  status: ToolPinStatus;
+  first_seen: number;
+  last_seen: number;
+  changed_at: number | null;
+  pending_hash: string | null;
+  pending_definition: string | null;
+}
+
+export interface ToolEventRow {
+  id: number;
+  session_id: string | null;
+  server: string;
+  tool: string;
+  kind: ToolEventKind;
+  severity: string | null;
+  hash: string | null;
+  prev_hash: string | null;
+  findings: string | null;
+  action: ToolEventAction;
+  created_at: number;
+}
 
 export interface ApprovalRow {
   id: number;
@@ -96,6 +126,36 @@ CREATE TABLE approvals (
   decided_by  TEXT
 );
 CREATE INDEX approvals_status ON approvals(status, created_at);
+`,
+  // 3: phase 3, tool definition pins and poisoning scan events
+  `
+CREATE TABLE tool_pins (
+  server             TEXT NOT NULL,
+  tool               TEXT NOT NULL,
+  hash               TEXT NOT NULL,
+  definition         TEXT NOT NULL,
+  status             TEXT NOT NULL DEFAULT 'pinned',
+  first_seen         REAL NOT NULL,
+  last_seen          REAL NOT NULL,
+  changed_at         REAL,
+  pending_hash       TEXT,
+  pending_definition TEXT,
+  PRIMARY KEY (server, tool)
+);
+CREATE TABLE tool_events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT,
+  server     TEXT NOT NULL,
+  tool       TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  severity   TEXT,
+  hash       TEXT,
+  prev_hash  TEXT,
+  findings   TEXT,
+  action     TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX tool_events_server ON tool_events(server, tool, created_at);
 `,
 ];
 
@@ -192,6 +252,86 @@ export class AuditStore {
   listApprovals(q: { status?: ApprovalStatus; limit?: number }): ApprovalRow[] {
     return this.db.prepare(`SELECT * FROM approvals ${q.status ? 'WHERE status = @status' : ''} ORDER BY id DESC LIMIT @limit`)
       .all({ status: q.status, limit: q.limit ?? 100 }) as ApprovalRow[];
+  }
+
+  getToolPin(server: string, tool: string): ToolPinRow | undefined {
+    return this.db.prepare('SELECT * FROM tool_pins WHERE server = ? AND tool = ?').get(server, tool) as ToolPinRow | undefined;
+  }
+
+  listToolPins(q: { server?: string; status?: ToolPinStatus } = {}): ToolPinRow[] {
+    const where: string[] = [];
+    if (q.server) where.push('server = @server');
+    if (q.status) where.push('status = @status');
+    const sql = `SELECT * FROM tool_pins ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY server, tool`;
+    return this.db.prepare(sql).all({ ...q }) as ToolPinRow[];
+  }
+
+  /** Inserts a new pin (TOFU) or refreshes last_seen if the existing trusted pin matches. */
+  upsertToolPin(p: { server: string; tool: string; hash: string; definition: string; at: number }): void {
+    this.db.prepare(`
+      INSERT INTO tool_pins (server, tool, hash, definition, status, first_seen, last_seen)
+      VALUES (@server, @tool, @hash, @definition, 'pinned', @at, @at)
+      ON CONFLICT(server, tool) DO UPDATE SET last_seen = @at WHERE hash = @hash AND status = 'pinned'`).run(p);
+  }
+
+  /** Keeps the original trusted pin intact and records the unapproved change for inspection/approval. */
+  markToolChanged(p: { server: string; tool: string; pendingHash: string; pendingDefinition: string; at: number }): void {
+    this.db.prepare(`
+      UPDATE tool_pins
+      SET status = 'changed', pending_hash = @pendingHash, pending_definition = @pendingDefinition,
+          changed_at = @at, last_seen = @at
+      WHERE server = @server AND tool = @tool`).run(p);
+  }
+
+  /** Clears a pending change when the server reverts back to the pinned definition. */
+  restoreToolPin(server: string, tool: string, at: number): void {
+    this.db.prepare(`
+      UPDATE tool_pins
+      SET status = 'pinned', pending_hash = NULL, pending_definition = NULL, changed_at = NULL, last_seen = ?
+      WHERE server = ? AND tool = ?`).run(at, server, tool);
+  }
+
+  /** Promotes changed tool pin(s) so the pending definition becomes the new trusted baseline. */
+  approveToolPin(server: string, tool?: string, at = Date.now()): number {
+    const where = tool ? 'server = ? AND tool = ?' : 'server = ?';
+    const args = tool ? [at, server, tool] : [at, server];
+    return this.db.prepare(`
+      UPDATE tool_pins
+      SET hash = pending_hash, definition = pending_definition, status = 'pinned',
+          pending_hash = NULL, pending_definition = NULL, changed_at = NULL, last_seen = ?
+      WHERE ${where} AND status = 'changed' AND pending_hash IS NOT NULL`).run(...args).changes;
+  }
+
+  /** Removes pin(s) so they are re-pinned on next tools/list. */
+  resetToolPin(server: string, tool?: string): number {
+    if (tool) return this.db.prepare('DELETE FROM tool_pins WHERE server = ? AND tool = ?').run(server, tool).changes;
+    return this.db.prepare('DELETE FROM tool_pins WHERE server = ?').run(server).changes;
+  }
+
+  recordToolEvent(e: {
+    sessionId?: string; server: string; tool: string; kind: ToolEventKind;
+    severity?: string; hash?: string; prevHash?: string; findings?: unknown;
+    action: ToolEventAction; at: number;
+  }): number {
+    const info = this.db.prepare(`
+      INSERT INTO tool_events (session_id, server, tool, kind, severity, hash, prev_hash, findings, action, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        e.sessionId ?? null, e.server, e.tool, e.kind, e.severity ?? null,
+        e.hash ?? null, e.prevHash ?? null, e.findings !== undefined ? this.serialize(e.findings).text : null,
+        e.action, e.at,
+      );
+    return Number(info.lastInsertRowid);
+  }
+
+  listToolEvents(q: { server?: string; tool?: string; kind?: ToolEventKind; limit?: number } = {}): ToolEventRow[] {
+    const where: string[] = [];
+    if (q.server) where.push('server = @server');
+    if (q.tool) where.push('tool = @tool');
+    if (q.kind) where.push('kind = @kind');
+    const sql = `SELECT * FROM tool_events ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+                 ORDER BY created_at DESC, id DESC LIMIT @limit`;
+    return this.db.prepare(sql).all({ ...q, limit: q.limit ?? 50 }) as ToolEventRow[];
   }
 
   close(): void {

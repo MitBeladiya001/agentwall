@@ -3,6 +3,7 @@ import type { Readable, Writable } from 'node:stream';
 import { LineSplitter } from '../jsonrpc.js';
 import type { AuditStore } from '../audit/store.js';
 import type { PolicyEngine } from '../policy/engine.js';
+import type { ToolGuardConfig } from '../tools/guard.js';
 import { Session } from '../session.js';
 
 export interface StdioProxyOptions {
@@ -25,6 +26,8 @@ export interface StdioProxyOptions {
   log?: (msg: string) => void;
   /** How long to wait for the upstream to exit after the agent disconnects. Default 5000 ms. */
   shutdownGraceMs?: number;
+  /** Overrides for tool-definition pinning and poisoning scanning. */
+  tools?: Partial<ToolGuardConfig>;
 }
 
 /**
@@ -46,6 +49,7 @@ export class StdioProxy {
       audit: opts.audit,
       policy: opts.policy,
       notify: opts.notify,
+      tools: opts.tools,
       log: this.log,
       toClient: (line) => void output.write(line + '\n'),
       toServer: (line) => void this.toChild?.write(line + '\n'),

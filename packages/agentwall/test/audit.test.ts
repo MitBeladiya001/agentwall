@@ -77,8 +77,53 @@ describe('AuditStore migrations', () => {
     const [row] = store.listCalls({ limit: 5 });
     expect(row).toMatchObject({ session_id: 'old', decision: null, rule: null });
     expect(store.listApprovals({})).toEqual([]);
+    expect(store.listToolPins({})).toEqual([]);
+    expect(store.listToolEvents({})).toEqual([]);
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('upgrades a phase-2 database in place and keeps its rows', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const Database = (await import('better-sqlite3')).default;
+    const dir = mkdtempSync(join(tmpdir(), 'agentwall-mig2-'));
+    const file = join(dir, 'v2.db');
+    const old = new Database(file);
+    old.exec(`CREATE TABLE calls (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, server TEXT NOT NULL,
+      direction TEXT NOT NULL, kind TEXT NOT NULL, rpc_id TEXT, method TEXT NOT NULL, tool TEXT, params TEXT, result TEXT,
+      error TEXT, status TEXT NOT NULL, started_at REAL NOT NULL, ended_at REAL, latency_ms REAL, truncated INTEGER NOT NULL DEFAULT 0,
+      decision TEXT, rule TEXT, reason TEXT);
+      CREATE TABLE approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, call_id INTEGER, session_id TEXT NOT NULL, server TEXT NOT NULL,
+      tool TEXT NOT NULL, args TEXT, rule TEXT, reason TEXT, status TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+      decided_at REAL, decided_by TEXT);
+      PRAGMA user_version = 2;
+      INSERT INTO calls (session_id, server, direction, kind, method, status, started_at, decision) VALUES ('v2', 'fs', 'client_to_server', 'request', 'ping', 'ok', 1, 'allow');`);
+    old.close();
+
+    store = new AuditStore(file);
+    expect(store.listCalls({ limit: 5 })[0]).toMatchObject({ session_id: 'v2', decision: 'allow' });
+    store.upsertToolPin({ server: 'fs', tool: 'read', hash: 'abc', definition: '{}', at: 10 });
+    expect(store.getToolPin('fs', 'read')).toMatchObject({ hash: 'abc', status: 'pinned' });
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('AuditStore tool pins and events', () => {
+  it('tracks pins, pending changes, approvals, resets, and events', () => {
+    store = new AuditStore(':memory:');
+    store.upsertToolPin({ server: 's', tool: 't1', hash: 'h1', definition: '{"name":"t1"}', at: 10 });
+    store.markToolChanged({ server: 's', tool: 't1', pendingHash: 'h2', pendingDefinition: '{"name":"t1","description":"x"}', at: 20 });
+    expect(store.listToolPins({ status: 'changed' })).toHaveLength(1);
+    expect(store.approveToolPin('s', 't1', 30)).toBe(1);
+    expect(store.getToolPin('s', 't1')).toMatchObject({ hash: 'h2', status: 'pinned', pending_hash: null });
+
+    store.recordToolEvent({ server: 's', tool: 't1', kind: 'rug_pull', severity: 'high', hash: 'h2', prevHash: 'h1', findings: [{ field: 'description' }], action: 'block', at: 20 });
+    expect(store.listToolEvents({ server: 's', kind: 'rug_pull' })).toHaveLength(1);
+    expect(store.resetToolPin('s', 't1')).toBe(1);
+    expect(store.getToolPin('s', 't1')).toBeUndefined();
   });
 });
 

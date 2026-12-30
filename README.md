@@ -9,7 +9,7 @@ Agent ──JSON-RPC──▶ AgentWall ──▶ MCP server (filesystem, github
                  audit log (SQLite)
 ```
 
-> Status: **phase 2 of 7.** Transparent stdio proxy, audit log and policy engine. Next: tool-poisoning detection, prompt-injection scanning and redaction. See [Roadmap](#roadmap).
+> Status: **phase 3 of 7.** Transparent stdio proxy, audit log, policy engine, and tool-poisoning defense. Next: prompt-injection scanning and redaction of tool outputs. See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -79,6 +79,13 @@ limits:
     tool: [write_file, edit_file]
     max: 30
     per: 1m                            # sliding window
+
+tools:
+  pin: true                            # pin canonical SHA-256 tool hashes (TOFU)
+  on_change: block                     # allow | warn | block when a pinned tool changes
+  scan: true                           # scan tool descriptions & schemas for poisoning
+  on_poison: block                     # allow | warn | block on scan findings
+  block_severity: high                 # low | medium | high threshold for blocking
 ```
 
 **Conditions** (`when`): every key is a dotted path into the tool's arguments (`options.recursive`). `a|b` checks each of those arguments that is present, and `$args` is the whole arguments object. Each operator in a condition must hold.
@@ -110,16 +117,30 @@ A few rules keep a policy from being weaker than it looks:
 
 If nobody answers within the timeout, the call is denied. If the agent cancels the call, it never reaches the server.
 
+## Tool-poisoning defense
+
+AgentWall inspects every `tools/list` response from upstream MCP servers (even without a policy file):
+
+- **Definition pinning (rug-pull detection).** The first time AgentWall sees a tool on a server, it pins a canonical SHA-256 hash of the tool's definition (sorted object keys, so harmless reordering never triggers a false alarm). If a later update changes the description, schema, or annotations, AgentWall keeps the original trusted pin, hides and blocks the tool, logs a `rug_pull` event, and alerts you. Inspect the change with `agentwall tools diff <server> <tool>` and trust it with `agentwall tools approve <server> [tool]`.
+- **Metadata poisoning scan.** Tool descriptions, schemas, and invisible/obfuscated property names are scanned for instruction-framing tags (`<IMPORTANT>`, `<SYSTEM>`), instruction overrides, concealment directives ("do not tell the user"), cross-tool hijacking, sensitive credential exfiltration, hidden side effects, HTML comments, zero-width and Unicode Tag smuggling (with decoded ASCII evidence), bidi controls, external exfiltration URLs, suspicious webhooks, and base64-encoded instruction payloads. High-severity tools are hidden from `tools/list` and blocked on `tools/call` by default.
+
+Turn either check off with `--no-pin` / `--no-scan` or tune thresholds under `tools:` in your policy file.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `agentwall run [--name N] [--policy FILE] [--db PATH] [--no-audit] [--no-notify] -- <cmd> [args…]` | Runs `<cmd>` as the upstream MCP server and proxies stdin/stdout to it |
+| `agentwall run [--name N] [--policy FILE] [--db PATH] [--no-audit] [--no-notify] [--no-pin] [--no-scan] -- <cmd> [args…]` | Runs `<cmd>` as the upstream MCP server and proxies stdin/stdout to it |
 | `agentwall logs [--session ID] [--server N] [--limit 20] [--json]` | Shows recent calls from the audit log |
 | `agentwall policy check FILE` | Validates a policy and prints warnings |
 | `agentwall policy test FILE --tool T [--server S] [--args JSON]` | Shows what the policy would do with a call |
 | `agentwall approvals [--all]` | Lists calls waiting for approval |
 | `agentwall approve ID` / `agentwall deny ID` | Decides one |
+| `agentwall tools list [--server N] [--changed]` | Lists pinned tool definitions and any pending changes |
+| `agentwall tools events [--server N] [--tool T] [--kind K] [--limit 30] [--json]` | Shows rug-pull, poisoning, and pin-approval events |
+| `agentwall tools diff SERVER TOOL` | Shows what changed between a pinned definition and the pending update |
+| `agentwall tools approve SERVER [TOOL]` | Trusts the pending changed definition as the new pin |
+| `agentwall tools reset SERVER [TOOL]` | Forgets pin(s) so they are re-pinned on the next `tools/list` |
 
 The audit log and approval queue live in `~/.agentwall/audit.db`, or wherever `$AGENTWALL_DB` points. `$AGENTWALL_POLICY` sets a default policy file.
 
@@ -137,7 +158,7 @@ The audit log and approval queue live in `~/.agentwall/audit.db`, or wherever `$
 
 1. ✅ Transparent stdio proxy + SQLite audit log
 2. ✅ Policy engine: ordered allow/deny/approve rules, argument conditions, rate limits, approvals (elicitation + CLI queue), hot reload
-3. Tool-poisoning defense: scan tool descriptions and pin definition hashes so a "rug-pull" update gets caught
+3. ✅ Tool-poisoning defense: scan tool descriptions and pin definition hashes so a "rug-pull" update gets caught
 4. Output scanning: prompt-injection detection (heuristics + a local classifier) and redaction of secrets and personal data
 5. Server mode: Streamable HTTP, several upstream servers, Postgres, dashboard
 6. Benchmark: a public attack corpus with precision, recall and latency overhead

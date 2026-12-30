@@ -6,6 +6,7 @@ import { Ajv } from 'ajv';
 import { isDeepStrictEqual } from 'node:util';
 import { PolicySchema, compileRegex, parseDuration, type Action, type Condition } from './schema.js';
 import { isInside, pathCandidates, resolveRoot } from './paths.js';
+import type { ToolGuardConfig } from '../tools/guard.js';
 
 export class PolicyError extends Error {
   constructor(readonly issues: string[], readonly file?: string) {
@@ -44,6 +45,7 @@ export interface CompiledPolicy {
   default: 'allow' | 'deny';
   hideDeniedTools: boolean;
   approval: { timeoutMs: number };
+  tools: ToolGuardConfig;
   rules: CompiledRule[];
   limits: CompiledLimit[];
   /** Hints such as "this glob looks like a path; use within". */
@@ -98,6 +100,13 @@ export function parsePolicy(text: string, opts: ParseOptions): CompiledPolicy {
     default: p.default,
     hideDeniedTools: p.hide_denied_tools,
     approval: { timeoutMs: parseDuration(p.approval.timeout) },
+    tools: {
+      pin: p.tools.pin,
+      onChange: p.tools.on_change,
+      scan: p.tools.scan,
+      onPoison: p.tools.on_poison,
+      blockSeverity: p.tools.block_severity,
+    },
     rules,
     limits: p.limits.map((l, i) => ({
       name: l.name ?? `limit #${i + 1}`,

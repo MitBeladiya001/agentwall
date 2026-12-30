@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { classify, type RpcId } from './jsonrpc.js';
 import type { AuditStore, Decision as LoggedDecision, Direction } from './audit/store.js';
 import type { PolicyEngine } from './policy/engine.js';
+import { DEFAULT_TOOL_GUARD_CONFIG, ToolGuard, type ToolGuardConfig } from './tools/guard.js';
 
 export interface SessionOptions {
   /** Name of the upstream server, used in policies and the audit log. */
@@ -18,6 +19,8 @@ export interface SessionOptions {
   notify?: (title: string, body: string) => void;
   /** How often to check the approval queue for a decision. Default 250 ms. */
   approvalPollMs?: number;
+  /** Overrides for tool-definition pinning and poisoning scanning (e.g. --no-pin, --no-scan). */
+  tools?: Partial<ToolGuardConfig>;
 }
 
 type Outcome = 'approved' | 'denied' | 'expired' | 'cancelled' | 'unavailable';
@@ -42,10 +45,12 @@ export class Session {
   private clientCanElicit = false;
   private initialized = false;
   private closed = false;
+  private readonly guard: ToolGuard;
 
   constructor(private readonly o: SessionOptions) {
     this.sessionId = o.sessionId ?? randomUUID();
     this.log = o.log ?? ((m) => process.stderr.write(`[agentwall] ${m}\n`));
+    this.guard = new ToolGuard({ audit: o.audit, sessionId: this.sessionId, log: this.log, notify: o.notify });
   }
 
   /** A line from the agent. The promise settles once the line has been forwarded or answered. */
@@ -107,21 +112,29 @@ export class Session {
   }
 
   private async gate(id: RpcId, callId: number | undefined, msg: any, line: string): Promise<void> {
-    const engine = this.o.policy?.();
     const tool = msg.params?.name;
-    if (!engine || typeof tool !== 'string') return this.o.toServer(line);
+    if (typeof tool !== 'string') return this.o.toServer(line);
+    const engine = this.o.policy?.();
     const args = msg.params?.arguments ?? {};
     const call = { server: this.o.serverName, tool, args };
 
-    const d = engine.evaluate(call);
+    const d = engine?.evaluate(call);
     const decided = (decision: LoggedDecision) =>
-      callId !== undefined && this.audit((a) => a.recordDecision(callId, { decision, rule: d.rule, reason: d.reason }));
-    const why = (text: string) => `${text} (policy rule: ${d.rule})`;
+      callId !== undefined && d && this.audit((a) => a.recordDecision(callId, { decision, rule: d.rule, reason: d.reason }));
+    const why = (text: string) => `${text} (policy rule: ${d!.rule})`;
 
-    if (d.action === 'deny') {
+    if (d?.action === 'deny') {
       decided('deny');
       return this.block(id, callId, why(d.reason ?? `the tool "${tool}" is not allowed`));
     }
+    const guardBlock = this.guard.checkCall(this.o.serverName, tool, this.toolConfig(engine));
+    if (guardBlock) {
+      callId !== undefined && this.audit((a) => a.recordDecision(callId, {
+        decision: guardBlock.decision, rule: guardBlock.decision, reason: guardBlock.reason,
+      }));
+      return this.block(id, callId, guardBlock.reason);
+    }
+    if (!engine || !d) return this.o.toServer(line);
     const limit = engine.take(call);
     if (!limit.ok) {
       callId !== undefined && this.audit((a) => a.recordDecision(callId, { decision: 'rate_limited', rule: limit.limit }));
@@ -238,13 +251,22 @@ export class Session {
 
   /** Returns a rewritten line if tools were removed, otherwise undefined. */
   private filterTools(msg: any): string | undefined {
-    const engine = this.o.policy?.();
     const tools = msg.result?.tools;
-    if (!engine || !Array.isArray(tools)) return undefined;
-    const kept = tools.filter((t: any) => typeof t?.name !== 'string' || !engine.isHidden(this.o.serverName, t.name));
+    if (!Array.isArray(tools)) return undefined;
+    const engine = this.o.policy?.();
+    const guard = this.guard.inspectList(this.o.serverName, tools, this.toolConfig(engine));
+    const kept = tools.filter((t: any) => {
+      if (typeof t?.name !== 'string') return true;
+      if (guard.blocked.has(t.name)) return false;
+      return !engine?.isHidden(this.o.serverName, t.name);
+    });
     if (kept.length === tools.length) return undefined;
     msg.result.tools = kept;
     return JSON.stringify(msg);
+  }
+
+  private toolConfig(engine: PolicyEngine | undefined): ToolGuardConfig {
+    return { ...DEFAULT_TOOL_GUARD_CONFIG, ...engine?.policy.tools, ...this.o.tools };
   }
 
   private record(direction: Direction, c: ReturnType<typeof classify>, msg: any): number | undefined {

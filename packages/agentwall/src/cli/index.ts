@@ -3,13 +3,14 @@ import { Command, Option } from 'commander';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { AuditStore, type ApprovalRow, type CallRow } from '../audit/store.js';
+import { AuditStore, type ApprovalRow, type CallRow, type ToolEventKind, type ToolEventRow, type ToolPinRow } from '../audit/store.js';
 import { StdioProxy } from '../proxy/stdio-proxy.js';
 import { deriveServerName } from '../name.js';
 import { loadPolicyFile } from '../policy/load.js';
 import { PolicyEngine } from '../policy/engine.js';
 import { watchPolicy } from '../policy/watch.js';
 import { desktopNotify } from '../notify.js';
+import { diffTools } from '../tools/hash.js';
 
 const defaultDb = () => process.env.AGENTWALL_DB ?? join(homedir(), '.agentwall', 'audit.db');
 const err = (m: string) => process.stderr.write(`[agentwall] ${m}\n`);
@@ -36,8 +37,10 @@ program
   .option('-p, --policy <file>', 'policy file (default: $AGENTWALL_POLICY); reloaded when it changes')
   .option('--no-audit', 'do not write an audit log (approvals then need a client with MCP elicitation)')
   .option('--no-notify', 'no desktop notification when a call waits for approval')
+  .option('--no-pin', 'do not pin tool definition hashes (disables rug-pull detection)')
+  .option('--no-scan', 'do not scan tool descriptions for poisoning')
   .passThroughOptions()
-  .action(async (command: string, args: string[], o: { name?: string; db?: string; policy?: string; audit: boolean; notify: boolean }) => {
+  .action(async (command: string, args: string[], o: { name?: string; db?: string; policy?: string; audit: boolean; notify: boolean; pin: boolean; scan: boolean }) => {
     // Fail closed: a policy that does not load stops AgentWall before the agent can use the server.
     const policyFile = o.policy ?? process.env.AGENTWALL_POLICY;
     let engine = policyFile ? new PolicyEngine(loadPolicyFile(policyFile)) : undefined;
@@ -51,10 +54,15 @@ program
         err(`audit log disabled: ${(e as Error).message}`);
       }
     }
+    const toolsOverride = {
+      ...(o.pin ? {} : { pin: false }),
+      ...(o.scan ? {} : { scan: false }),
+    };
     const proxy = new StdioProxy({
       command, args, serverName: o.name ?? deriveServerName(command, args), audit,
       policy: () => engine,
       notify: o.notify ? desktopNotify : undefined,
+      tools: toolsOverride,
     });
     if (policyFile) {
       watchPolicy(policyFile, (p) => {
@@ -156,6 +164,144 @@ for (const [name, status] of [['approve', 'approved'], ['deny', 'denied']] as co
         store.close();
       }
     });
+}
+
+const toolsCmd = program.command('tools').description('Inspect pinned tool definitions, diffs, and poisoning events');
+
+toolsCmd
+  .command('list')
+  .description('List pinned tool definitions')
+  .option('--db <path>', 'audit database')
+  .option('--server <name>', 'only this server')
+  .option('--changed', 'only tools whose definition changed since pinned')
+  .action((o: { db?: string; server?: string; changed?: boolean }) => {
+    const store = openStore(o.db ?? defaultDb());
+    const rows = store.listToolPins({ server: o.server, status: o.changed ? 'changed' : undefined });
+    store.close();
+    if (!rows.length) return void process.stdout.write(o.changed ? 'No changed tools.\n' : 'No pinned tools yet.\n');
+    process.stdout.write(formatPins(rows) + '\n');
+  });
+
+toolsCmd
+  .command('events')
+  .description('Show tool-poisoning and rug-pull events')
+  .option('--db <path>', 'audit database')
+  .option('--server <name>', 'only this server')
+  .option('--tool <name>', 'only this tool')
+  .option('--kind <kind>', 'only this kind (new, rug_pull, poisoned, approved, restored, reset)')
+  .addOption(new Option('-l, --limit <n>', 'how many rows').default(30).argParser((v) => parseInt(v, 10)))
+  .option('--json', 'print JSON lines with full findings')
+  .action((o: { db?: string; server?: string; tool?: string; kind?: string; limit: number; json?: boolean }) => {
+    const store = openStore(o.db ?? defaultDb());
+    const rows = store.listToolEvents({ server: o.server, tool: o.tool, kind: o.kind as ToolEventKind | undefined, limit: o.limit }).reverse();
+    store.close();
+    if (o.json) {
+      for (const r of rows) process.stdout.write(JSON.stringify(r) + '\n');
+      return;
+    }
+    if (!rows.length) return void process.stdout.write('No tool events logged yet.\n');
+    process.stdout.write(formatToolEvents(rows) + '\n');
+  });
+
+toolsCmd
+  .command('diff')
+  .description('Show what changed between a pinned tool definition and the new version')
+  .argument('<server>')
+  .argument('<tool>')
+  .option('--db <path>', 'audit database')
+  .action((server: string, tool: string, o: { db?: string }) => {
+    const store = openStore(o.db ?? defaultDb());
+    const pin = store.getToolPin(server, tool);
+    store.close();
+    if (!pin) throw new Error(`no pin found for ${server} → ${tool}`);
+    if (pin.status !== 'changed' || !pin.pending_definition) {
+      return void process.stdout.write(`${server} → ${tool} matches its pinned definition (${pin.hash.slice(0, 12)}).\n`);
+    }
+    const diffs = diffTools(JSON.parse(pin.definition), JSON.parse(pin.pending_definition));
+    let out = `${server} → ${tool}: ${pin.hash.slice(0, 12)} → ${(pin.pending_hash ?? '').slice(0, 12)}\n`;
+    for (const d of diffs) {
+      out += `  ${d.field} (${d.change})\n`;
+      if (d.before !== undefined) out += `    - ${d.before}\n`;
+      if (d.after !== undefined) out += `    + ${d.after}\n`;
+    }
+    process.stdout.write(out);
+  });
+
+toolsCmd
+  .command('approve')
+  .description('Trust the pending changed definition for a tool (or all changed tools on a server)')
+  .argument('<server>')
+  .argument('[tool]')
+  .option('--db <path>', 'audit database')
+  .action((server: string, tool: string | undefined, o: { db?: string }) => {
+    const store = openStore(o.db ?? defaultDb());
+    try {
+      const targets = store.listToolPins({ server, status: 'changed' }).filter((p) => !tool || p.tool === tool);
+      const count = store.approveToolPin(server, tool);
+      if (!count) throw new Error(tool ? `no pending change for ${server} → ${tool}` : `no pending changes for ${server}`);
+      const at = Date.now();
+      for (const p of targets) {
+        store.recordToolEvent({ server, tool: p.tool, kind: 'approved', hash: p.pending_hash ?? undefined, prevHash: p.hash, action: 'approve', at });
+      }
+      process.stdout.write(`Approved ${count} tool${count === 1 ? '' : 's'} on ${server}.\n`);
+    } finally {
+      store.close();
+    }
+  });
+
+toolsCmd
+  .command('reset')
+  .description('Forget pinned hash(es) so they are re-pinned on the next tools/list')
+  .argument('<server>')
+  .argument('[tool]')
+  .option('--db <path>', 'audit database')
+  .action((server: string, tool: string | undefined, o: { db?: string }) => {
+    const store = openStore(o.db ?? defaultDb());
+    try {
+      const targets = store.listToolPins({ server }).filter((p) => !tool || p.tool === tool);
+      const count = store.resetToolPin(server, tool);
+      if (!count) throw new Error(tool ? `no pin found for ${server} → ${tool}` : `no pins found for ${server}`);
+      const at = Date.now();
+      for (const p of targets) {
+        store.recordToolEvent({ server, tool: p.tool, kind: 'reset', prevHash: p.hash, action: 'allow', at });
+      }
+      process.stdout.write(`Reset ${count} pin${count === 1 ? '' : 's'} on ${server}.\n`);
+    } finally {
+      store.close();
+    }
+  });
+
+function formatPins(rows: ToolPinRow[]): string {
+  const head = ['SERVER', 'TOOL', 'STATUS', 'HASH', 'PENDING', 'LAST SEEN'];
+  const body = rows.map((r) => [
+    r.server,
+    r.tool,
+    r.status,
+    r.hash.slice(0, 12),
+    r.pending_hash ? r.pending_hash.slice(0, 12) : '',
+    new Date(r.last_seen).toISOString().replace('T', ' ').slice(0, 19),
+  ]);
+  const widths = head.map((h, i) => Math.max(h.length, ...body.map((b) => b[i]!.length)));
+  return [head, ...body].map((cols) => cols.map((c, i) => c.padEnd(widths[i]!)).join('  ').trimEnd()).join('\n');
+}
+
+function formatToolEvents(rows: ToolEventRow[]): string {
+  const head = ['TIME', 'SERVER', 'TOOL', 'EVENT', 'SEVERITY', 'ACTION', 'DETAIL'];
+  const body = rows.map((r) => [
+    new Date(r.created_at).toISOString().slice(11, 23),
+    r.server,
+    r.tool,
+    r.kind,
+    r.severity ?? '',
+    r.action,
+    r.kind === 'rug_pull' || r.kind === 'approved'
+      ? `${(r.prev_hash ?? '').slice(0, 8)} → ${(r.hash ?? '').slice(0, 8)}`
+      : r.kind === 'poisoned' && r.findings
+        ? (() => { try { return (JSON.parse(r.findings) as { rule: string }[]).map((f) => f.rule).join(', '); } catch { return ''; } })()
+        : r.hash ? r.hash.slice(0, 12) : '',
+  ]);
+  const widths = head.map((h, i) => Math.max(h.length, ...body.map((b) => b[i]!.length)));
+  return [head, ...body].map((cols) => cols.map((c, i) => c.padEnd(widths[i]!)).join('  ').trimEnd()).join('\n');
 }
 
 function formatApproval(a: ApprovalRow): string {

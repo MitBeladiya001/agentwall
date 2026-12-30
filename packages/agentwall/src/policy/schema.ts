@@ -69,6 +69,14 @@ export const LimitSchema = z.strictObject({
   per: duration,
 });
 
+export const ToolGuardSchema = z.strictObject({
+  pin: z.boolean().default(true),
+  on_change: z.enum(['allow', 'warn', 'block']).default('block'),
+  scan: z.boolean().default(true),
+  on_poison: z.enum(['allow', 'warn', 'block']).default('block'),
+  block_severity: z.enum(['low', 'medium', 'high']).default('high'),
+});
+
 export const PolicySchema = z.strictObject({
   version: z.literal(1),
   default: z.enum(['allow', 'deny']).default('allow'),
@@ -76,6 +84,13 @@ export const PolicySchema = z.strictObject({
   approval: z.strictObject({
     timeout: duration.default('2m'),
   }).default({ timeout: '2m' }),
+  tools: ToolGuardSchema.default({
+    pin: true,
+    on_change: 'block',
+    scan: true,
+    on_poison: 'block',
+    block_severity: 'high',
+  }),
   rules: z.array(RuleSchema).default([]),
   limits: z.array(LimitSchema).default([]),
 });
