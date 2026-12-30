@@ -9,7 +9,7 @@ Agent ──JSON-RPC──▶ AgentWall ──▶ MCP server (filesystem, github
                  audit log (SQLite)
 ```
 
-> Status: **phase 4 of 7.** Transparent stdio proxy, audit log, policy engine, tool-poisoning defense, and output scanning/redaction. Next: server mode (Streamable HTTP, multi-upstream, Postgres, dashboard). See [Roadmap](#roadmap).
+> Status: **phase 5 of 7.** Transparent stdio proxy, policy engine, tool-poisoning defense, output scanning/redaction, and Streamable HTTP server mode with multi-upstream routing, Postgres backend, and web dashboard. Next: attack benchmark suite. See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -142,11 +142,29 @@ AgentWall inspects every `tools/call` response (both `content[].text` and `struc
 
 Turn off with `--no-output-scan` / `--no-redact`, or inspect events with `agentwall outputs`.
 
+## Server mode (Streamable HTTP, multi-upstream, Postgres, dashboard)
+
+Run AgentWall as a centralized HTTP firewall fronting multiple stdio and remote Streamable HTTP MCP servers. Every client session reuses the exact same `Session` core (policy, approvals, rate limits, tool-poisoning defense, output scanning, and redaction).
+
+```sh
+# Multi-upstream YAML config (see examples/server/agentwall.yaml)
+agentwall serve --config examples/server/agentwall.yaml
+
+# Or expose a single stdio MCP server quickly over HTTP
+agentwall serve --name filesystem --port 8787 --policy policy.yaml -- npx -y @modelcontextprotocol/server-filesystem .
+```
+
+- **Endpoints:** `POST/GET/DELETE /mcp/<serverName>` (`Mcp-Session-Id` lifecycle, JSON responses, batch requests, and SSE stream for server notifications/elicitations), `GET /mcp` (lists configured upstreams), `GET /health`.
+- **Auth:** set `auth.bearer_token` (supports `${ENV_VAR}` interpolation) or `--token` / `$AGENTWALL_TOKEN`. Checked with constant-time comparison on `/mcp/*` and `/api/*`. Binds to `127.0.0.1` by default.
+- **Postgres backend:** configure `database.postgres` or `--postgres` (requires optional `npm install pg`). Uses versioned schema migrations (`agentwall_migrations`) matching the SQLite schema.
+- **Embedded dashboard:** served at `GET /` with live stats, calls, approvals (one-click approve/deny), tool pins (approve/reset), tool events, and output events. All dynamic text is HTML-escaped.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `agentwall run [--name N] [--policy FILE] [--db PATH] [--no-audit] [--no-notify] [--no-pin] [--no-scan] [--no-output-scan] [--no-redact] [--redact-pii] -- <cmd> [args…]` | Runs `<cmd>` as the upstream MCP server and proxies stdin/stdout to it |
+| `agentwall serve [--config FILE] [--name N] [--host H] [--port P] [--policy FILE] [--db PATH] [--postgres URL] [--token T] [--no-dashboard] [-- <cmd> [args…]]` | Runs AgentWall as a Streamable HTTP proxy with multi-upstream routing and web dashboard |
 | `agentwall logs [--session ID] [--server N] [--limit 20] [--json]` | Shows recent calls from the audit log |
 | `agentwall policy check FILE` | Validates a policy and prints warnings |
 | `agentwall policy test FILE --tool T [--server S] [--args JSON]` | Shows what the policy would do with a call |
@@ -177,7 +195,7 @@ The audit log and approval queue live in `~/.agentwall/audit.db`, or wherever `$
 2. ✅ Policy engine: ordered allow/deny/approve rules, argument conditions, rate limits, approvals (elicitation + CLI queue), hot reload
 3. ✅ Tool-poisoning defense: scan tool descriptions and pin definition hashes so a "rug-pull" update gets caught
 4. ✅ Output scanning: prompt-injection detection (heuristics + a local classifier) and redaction of secrets and personal data
-5. Server mode: Streamable HTTP, several upstream servers, Postgres, dashboard
+5. ✅ Server mode: Streamable HTTP, several upstream servers, Postgres, dashboard
 6. Benchmark: a public attack corpus with precision, recall and latency overhead
 7. Release on npm and as a Docker image
 

@@ -1,0 +1,35 @@
+# Example multi-upstream AgentWall server configuration.
+# Run with:
+#   agentwall serve --config examples/server/agentwall.yaml
+version: 1
+
+listen:
+  host: 127.0.0.1
+  port: 8787
+
+# Optional bearer token required on /mcp/* and /api/* requests.
+# auth:
+#   bearer_token: ${AGENTWALL_TOKEN}
+
+policy: ../policies/filesystem.yaml
+
+database:
+  sqlite: ~/.agentwall/audit.db
+  # Or use Postgres (requires `npm install pg`):
+  # postgres: postgres://agentwall:password@127.0.0.1:5432/agentwall
+
+dashboard:
+  enabled: true
+
+upstreams:
+  filesystem:
+    type: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
+  # Example remote Streamable HTTP MCP server:
+  # remote:
+  #   type: http
+  #   url: http://127.0.0.1:9001/mcp
+  #   headers:
+  #     Authorization: Bearer ${REMOTE_MCP_TOKEN}

@@ -11,6 +11,9 @@ import { PolicyEngine } from '../policy/engine.js';
 import { watchPolicy } from '../policy/watch.js';
 import { desktopNotify } from '../notify.js';
 import { diffTools } from '../tools/hash.js';
+import { loadServerConfigFile, type UpstreamConfig } from '../server/config.js';
+import { AgentWallServer } from '../server/http-server.js';
+import { PostgresStore } from '../audit/postgres.js';
 
 const defaultDb = () => process.env.AGENTWALL_DB ?? join(homedir(), '.agentwall', 'audit.db');
 const err = (m: string) => process.stderr.write(`[agentwall] ${m}\n`);
@@ -385,6 +388,101 @@ function formatTable(rows: CallRow[]): string {
   const widths = head.map((h, i) => Math.max(h.length, ...body.map((b) => b[i]!.length)));
   return [head, ...body].map((cols) => cols.map((c, i) => c.padEnd(widths[i]!)).join('  ').trimEnd()).join('\n');
 }
+
+program
+  .command('serve')
+  .description('Run AgentWall as a Streamable HTTP MCP firewall server with an optional dashboard')
+  .usage('[options] [-- <command> [args...]]')
+  .argument('[command]', 'single upstream stdio command (when not using --config)')
+  .argument('[args...]', 'arguments for the upstream command')
+  .option('-c, --config <file>', 'YAML server config file (supports multiple stdio/http upstreams and Postgres)')
+  .option('-n, --name <name>', 'upstream server name when using -- <command>')
+  .option('--host <host>', 'bind address (default: 127.0.0.1)')
+  .option('--port <port>', 'listen port (default: 8787)', (v) => parseInt(v, 10))
+  .option('-p, --policy <file>', 'policy file (reloaded on change)')
+  .option('--db <path>', 'SQLite audit database (default: $AGENTWALL_DB or ~/.agentwall/audit.db)')
+  .option('--postgres <url>', 'Postgres connection string (requires optional "pg" package)')
+  .option('--token <token>', 'require Authorization: Bearer <token> on /mcp and /api')
+  .option('--no-dashboard', 'disable the embedded web dashboard')
+  .option('--no-audit', 'disable the local SQLite audit log')
+  .option('--no-notify', 'disable desktop notifications')
+  .option('--no-pin', 'disable tool definition hash pinning')
+  .option('--no-scan', 'disable tool description poisoning scans')
+  .option('--no-output-scan', 'disable prompt-injection scanning on tool outputs')
+  .option('--no-redact', 'disable secret redaction on tool outputs')
+  .option('--redact-pii', 'also redact PII from tool outputs')
+  .passThroughOptions()
+  .action(async (command: string | undefined, args: string[], o: {
+    config?: string; name?: string; host?: string; port?: number; policy?: string; db?: string; postgres?: string;
+    token?: string; dashboard: boolean; audit: boolean; notify: boolean; pin: boolean; scan: boolean;
+    outputScan: boolean; redact: boolean; redactPii?: boolean;
+  }) => {
+    const cfg = o.config ? loadServerConfigFile(o.config) : undefined;
+    let upstreams: Record<string, UpstreamConfig>;
+    if (cfg) {
+      upstreams = cfg.upstreams;
+    } else if (command) {
+      const name = o.name ?? deriveServerName(command, args);
+      upstreams = { [name]: { type: 'stdio', command, args, env: {} } };
+    } else {
+      throw new Error('provide either --config <file> or -- <command> [args...]');
+    }
+
+    const policyFile = o.policy ?? cfg?.policyFile ?? process.env.AGENTWALL_POLICY;
+    let engine = policyFile ? new PolicyEngine(loadPolicyFile(policyFile)) : undefined;
+    for (const w of engine?.policy.warnings ?? []) err(`warning: ${w}`);
+
+    let audit: AuditStore | undefined;
+    if (o.audit) {
+      try {
+        audit = openStore(o.db ?? cfg?.sqlitePath ?? defaultDb());
+      } catch (e) {
+        err(`audit log disabled: ${(e as Error).message}`);
+      }
+    }
+
+    const pgUrl = o.postgres ?? cfg?.postgresUrl;
+    const postgres = pgUrl ? await PostgresStore.connect(pgUrl) : undefined;
+
+    const server = new AgentWallServer({
+      host: o.host ?? cfg?.host ?? '127.0.0.1',
+      port: o.port ?? cfg?.port ?? 8787,
+      bearerToken: o.token ?? cfg?.bearerToken ?? process.env.AGENTWALL_TOKEN,
+      upstreams,
+      audit,
+      postgres,
+      policy: () => engine,
+      dashboardEnabled: o.dashboard && (cfg?.dashboardEnabled ?? true),
+      notify: o.notify ? desktopNotify : undefined,
+      tools: { ...(o.pin ? {} : { pin: false }), ...(o.scan ? {} : { scan: false }) },
+      outputGuard: {
+        ...(o.outputScan ? {} : { scan: false }),
+        ...(o.redact ? {} : { redactSecrets: false }),
+        ...(o.redactPii ? { redactPii: true } : {}),
+      },
+    });
+
+    const unwatch = policyFile
+      ? watchPolicy(policyFile, (p) => {
+          engine = engine!.withPolicy(p);
+          server.policyChanged();
+        }, err)
+      : undefined;
+
+    const url = await server.start();
+    process.stdout.write(`AgentWall listening on ${url}\n`);
+    for (const name of Object.keys(upstreams)) process.stdout.write(`  MCP:       ${url}/mcp/${name}\n`);
+    if (o.dashboard && (cfg?.dashboardEnabled ?? true)) process.stdout.write(`  Dashboard: ${url}/\n`);
+
+    const shutdown = async () => {
+      unwatch?.();
+      await server.close();
+      await postgres?.close();
+      audit?.close();
+      process.exit(0);
+    };
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sig, () => void shutdown());
+  });
 
 program.parseAsync().catch((e) => {
   process.stderr.write(`agentwall: ${(e as Error).message}\n`);

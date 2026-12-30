@@ -9,3 +9,6 @@ export { redactText, type RedactOptions, type RedactionCategory, type RedactionF
 export { InjectionClassifier, defaultClassifier, type TrainingSample } from './output/classifier.js';
 export { detectInjection, type DetectInjectionOptions, type InjectionFinding, type InjectionLabel, type InjectionScanResult } from './output/injection.js';
 export { OutputGuard, DEFAULT_OUTPUT_GUARD_CONFIG, type OutputGuardConfig, type OnInjectionAction } from './output/guard.js';
+export { PostgresStore, POSTGRES_MIGRATIONS, type PgPoolLike, type PostgresOptions } from './audit/postgres.js';
+export { loadServerConfigFile, parseServerConfig, ServerConfigError, type LoadedServerConfig, type UpstreamConfig } from './server/config.js';
+export { AgentWallServer, type AgentWallServerOptions } from './server/http-server.js';
